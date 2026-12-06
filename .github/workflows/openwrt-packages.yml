@@ -22,9 +22,9 @@ name: OpenWrt Packages (apk to Releases)
 # The Go packages share an archive generated from their pinned source commit.
 # CI verifies the archive before seeding it into the SDK's download cache.
 #
-# NOTE: go.mod declares a newer Go than most SDKs ship, and OpenWrt's
-# golang-package.mk forces GOTOOLCHAIN=local. The build script relaxes that
-# override inside the container, so the runner needs access to proxy.golang.org.
+# The build script selects the toolchain declared in the workflow checkout's
+# go.mod, including when the pinned source archive declares an older version.
+# The SDK container needs access to proxy.golang.org to fetch that toolchain.
 #
 # Runner and action runtimes are pinned: ubuntu-24.04 (ubuntu-latest is
 # migrating to Ubuntu 26) and Node 24 runtimes for every action. Note that

@@ -67,18 +67,20 @@ echo "::group::feeds update / install"
 echo "::endgroup::"
 
 echo "::group::Go toolchain compatibility"
-# go.mod declares a newer Go than most SDKs ship. OpenWrt forces
-# GOTOOLCHAIN=local in golang-package.mk, which makes `go build` fail with
-# "go.mod requires go >= X (GOTOOLCHAIN=local)". Relax it inside this throwaway
-# container so the host Go can fetch the declared toolchain from the module
-# proxy. GitHub-hosted runners have outbound access to proxy.golang.org.
+# The pinned source archive can declare an older Go than the release workflow.
+# Select the workflow's toolchain explicitly so Go can fetch it from the module
+# proxy even when the archive's go.mod would allow the SDK's bundled version.
+go_toolchain=auto
+if [ -n "${REQUIRED_GO:-}" ]; then
+    go_toolchain="go${REQUIRED_GO}"
+fi
 golang_mk=feeds/packages/lang/golang/golang-package.mk
 if [ -f "$golang_mk" ] && grep -q 'GOTOOLCHAIN=local' "$golang_mk"; then
-    sed -i 's/GOTOOLCHAIN=local/GOTOOLCHAIN=auto/' "$golang_mk"
-    echo "::notice::$SDK_TAG: GOTOOLCHAIN=auto (go.mod requires Go ${REQUIRED_GO:-unknown})"
+    sed -i "s/GOTOOLCHAIN=local/GOTOOLCHAIN=$go_toolchain/" "$golang_mk"
 else
-    echo "::notice::$SDK_TAG: golang-package.mk has no GOTOOLCHAIN=local override"
+    export GOTOOLCHAIN="$go_toolchain"
 fi
+echo "::notice::$SDK_TAG: GOTOOLCHAIN=$go_toolchain"
 echo "::endgroup::"
 
 echo "::group::Build packages"

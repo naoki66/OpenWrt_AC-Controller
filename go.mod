@@ -1,6 +1,6 @@
 module github.com/naoki66/ac-controller
 
-go 1.26.0
+go 1.27.4
 
 require (
 	golang.org/x/sys v0.50.0
