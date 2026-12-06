@@ -29,7 +29,7 @@
 **动手前请先看这里：**
 
 - 项目处于 **v0.x 早期阶段**，功能、API 与配置格式仍可能变化，不建议直接用于关键生产网络。
-- AP 侧**已验证的硬件**只有 Brightspeed/Gemtek **XR1710G**（airoha/an7581、arm64、DSA），配套 [ImmortalWrt 固件](https://github.com/naoki66/ImmortalWrt-for-Gemtek-brightspeed/releases)。其他 OpenWrt 系设备需自行验证：要求 DSA 网络模型、`procd`/`ubus`/`uci`/`hostapd` 可用，11k/11v 还要求 hostapd 暴露 `rrm_nr_get_own`、`rrm_nr_set`、`bss_transition_request`。设备页的能力徽章是**运行时实测**：11k/11v 探测 ubus 方法面，11r（FT）读取 netifd 生成的 hostapd 运行配置（`/var/run/hostapd-*.conf`）并附带移动域（MDID），全部 BSS 满足才亮。
+- AP 侧**已验证的硬件**只有 Brightspeed/Gemtek **XR1710G**（airoha/an7581、arm64、DSA），配套 [ImmortalWrt 固件](https://github.com/naoki66/ImmortalWrt-for-Gemtek-brightspeed/releases)。其他 OpenWrt 系设备需自行验证：要求 DSA 网络模型、`procd`/`ubus`/`uci`/`hostapd` 可用，11k/11v 还要求 hostapd 暴露 `rrm_nr_get_own`、`rrm_nr_set`、`bss_transition_request`。设备页的 11k/11v 徽章检查所有 BSS 的 ubus 方法。Agent 从 netifd 生成的 hostapd 运行配置（`/var/run/hostapd-*.conf`）读取各 BSS 的 11r（FT）状态。设备页显示已启用的 BSS 数量，点击徽章可查看各 SSID 的频段和移动域（MDID）。
 - 自动发现要求 AP 与 AC 在**同一广播域**；跨三层需在 AP 的 LuCI 页面填「控制器地址」（见第 8 节）。
 - 镜像为 `linux/amd64` + `linux/arm64` 多架构清单，`docker pull` 会自动选择。
 
@@ -191,11 +191,7 @@ src-git --root=agent/openwrt ac_agent https://github.com/naoki66/OpenWrt_AC-Cont
 # menuconfig 选中后编译，把生成的包装到 AP
 ```
 
-两个包的 `PKG_SOURCE_VERSION` 跟随仓库默认分支 `main`，不再钉死 commit，改了 agent 代码无需同步改 Makefile。三点需要注意：
-
-- OpenWrt 的源码包缓存以 `<包名>-<PKG_VERSION>.tar.zst` 命名（`include/download.mk`），已有的 `dl/` 缓存不会因分支更新而自动刷新；发版时递增 `PKG_VERSION` / `PKG_RELEASE`，或删掉 `dl/ac-agent-*.tar.zst`、`dl/ac-controller-*.tar.zst` 强制重新拉取。
-- `PKG_MIRROR_HASH:=skip` 必须保留（分支 tip 会移动，tarball 内容不可复现）；两个包也不再向二进制注入具体 commit，实际源码提交记录在每个 Release 的 `build-info.txt` 里。
-- 想复现某次旧构建，本地覆盖即可：`make ... PKG_SOURCE_VERSION=<完整 commit SHA>`。
+`ac-agent` 和 `ac-controller` 共用 Release 发布的源码归档。Makefile 固定源码提交与 SHA-256，OpenWrt 在解包前验证校验值。Release 的 `build-info.txt` 同时记录 Go 源码提交和打包配置提交。
 
 ### 方式 C：从 Releases 下载 ipk / apk 安装
 
@@ -203,10 +199,9 @@ src-git --root=agent/openwrt ac_agent https://github.com/naoki66/OpenWrt_AC-Cont
 
 | 包 | 版本 | 源码 | 内容 |
 |---|---|---|---|
-| `ac-agent` | `0.3.0-1` | `main` 分支（不锁 commit） | agent 本体、procd init 脚本、`/etc/config/ac` |
-| `luci-app-ac-agent` | `1.0.0-6` | 随仓库 | LuCI 设置页与 `luci-i18n-ac-agent-zh-cn` 中文语言包 |
-
-AC 端本机包 `ac-controller` 为 `0.2.0-1`，源码同样跟随 `main`，见第 5 节（开发测试中，工作流默认不构建，可打开 `build_controller` 输入）。
+| `ac-agent` | `0.3.2-r1` | 固定提交 | Agent 本体、procd init 脚本、`/etc/config/ac` |
+| `luci-app-ac-agent` | `1.0.0-r10` | 随 Release 标签 | LuCI 设置页与 `luci-i18n-ac-agent-zh-cn` 中文语言包 |
+| `ac-controller` | `0.2.2-r1` | 固定提交 | OpenWrt 上的 AC 本机包，见第 5 节 |
 
 默认只发布 `25.12.6` 的 `.apk`，架构为 `aarch64_cortex-a53`；`x86_64`、`mipsel_24kc` 和 24.10 的 `.ipk` 已从默认矩阵移除。需要其它架构或 `.ipk` 时，手动运行 [OpenWrt Packages 工作流](https://github.com/naoki66/OpenWrt_AC-Controller/actions/workflows/openwrt-packages.yml) 并修改 `targets` 输入即可。每个 Release 还附带 `build-info.txt`（源码 commit、Go 版本、SDK 标签清单）与 `SHA256SUMS`。
 
@@ -240,16 +235,20 @@ ac-agent reset-management
 /etc/init.d/ac-agent start
 ```
 
-### 通用 AP 固件：在 LuCI 配置共享密钥
+重刷后若提示 MAC 已登记到其他 AP 身份，在 AC 上对该设备点「解绑」，等待 AP 重新登记为待采纳，再选择模板采纳。解绑保留设备参数、历史和配置版本号；重新采纳前不会向新身份下发配置。无需删除设备记录。
+
+### 兼容旧版认证：在 LuCI 配置共享密钥
+
+当前版本默认使用设备身份自动采纳，无需填写共享密钥。仅使用旧版共享密钥接入时启用以下兼容设置。
 
 1. 在 AC 网页打开「AP 管理 → 共享密钥」，点「生成随机密钥」→「保存密钥」→「复制密钥」。已有密钥可直接复制。
-2. 在每台 AP 的 LuCI 打开「控制 → AC Agent → 控制器连接」，粘贴到「共享密钥」，点「保存并应用」。
+2. 在每台 AP 的 LuCI 打开「控制 → AC Agent → 控制器连接」，开启「兼容旧版认证」，粘贴到显示出的「共享密钥」，点「保存并应用」。关闭兼容认证并保存会移除旧密钥，恢复设备身份自动采纳。
 
 同一广播域可留空「控制器地址」；跨三层填 `AC地址:端口`，默认端口 `8090`。设备上线后，到 AC 的「设备概览」选择模板并采纳。
 
-从旧版升级时，请同时更新 AC、AP agent 和 LuCI 插件，保留 AC 数据目录，并确认两端的共享密钥一致。更换密钥后，各 AP 需要更新到相同的新值才能重新连接。
+从旧版升级时，请同时更新 AC、AP agent 和 LuCI 插件，并保留 AC 数据目录。继续使用兼容认证时，两端共享密钥须一致；更换后各 AP 需要更新到相同的新值才能重新连接。设备身份自动采纳无需手动同步共享密钥。
 
-多 AP 离线漫游时，把各 AP 的 `ac.agent.peer_network` 指向彼此可达的同一二层管理 VLAN，并配置相同的协同密钥。该选项是 OpenWrt 的逻辑接口名，例如 `lan3`，不一定是默认的 `lan`。LuCI 和 `ac-agent status` 可查看实际设备名、传输方式和已发现的 AP/BSS 数；AC 心跳正常不能证明 AP 间协同正常。
+多 AP 离线漫游时，把各 AP 的 `ac.agent.peer_network` 指向彼此可达的同一二层管理 VLAN，并配置相同的协同密钥。填 OpenWrt 逻辑接口名，默认 `lan`，也可指定 `lan3`。下发后如果逻辑名仍相同，Agent 最迟在下一次接口检查时重新绑定底层设备。改了逻辑名时，在 LuCI 更新该值并重启 Agent。IPv6 组播和 IPv4 广播均限定在该设备上。LuCI 和 `ac-agent status` 可查看实际设备名、传输方式和已发现的 AP/BSS 数。
 
 在 AP 上可用 `AC_SECRET="$(uci -q get ac.agent.secret)" ac-agent peers --peer-network lan3 --listen 45s` 被动验证指定 VLAN 上的同密钥邻居及匹配 SSID 的 BSS 数；该命令不下发配置或发出漫游建议。
 
@@ -321,7 +320,7 @@ curl -s -b ac.jar http://<AC_IP>:8090/api/v1/devices
 |---|---|
 | AP 一直 `discovering` | compose 是否 `network_mode: host`；AC 是否监听 UDP 29820；是否同一广播域；跨三层是否在 LuCI 填了「控制器地址」 |
 | 每 20s 收到 401 | 核对 AC「AP 管理」和 AP 的 LuCI 是否使用相同的共享密钥 |
-| AP 报 "already registered to another AP identity"（409） | 该 MAC 在控制器上保留着旧纳管绑定（多为整机重刷/换机后设备密钥变更）。在 AC 设备操作里点「删除设备」清掉记录，AP 会以新身份重新登记待采纳；「解绑」不能清此绑定 |
+| AP 报 "already registered to another AP identity"（409） | 该 MAC 在控制器上保留着旧纳管绑定（多为整机重刷/换机后设备密钥变更）。在 AC 设备操作里点「解绑」，等待 AP 以新身份重新登记后再采纳，设备参数、版本号与历史会保留；需要彻底清除历史时可用「删除设备」 |
 | 定时任务时间差 8 小时 | 定时按控制器本地时区计算：确认容器 `TZ` 有效（compose 里写 `TZ: Asia/Shanghai`，不要手写 `${TZ:-...}`）；改动时区后重新保存各定时 |
 | 心跳认证失败 | 核对共享密钥、控制器地址，以及 AC 和 AP 的版本是否匹配 |
 | 容器起不来 / 数据库报错 | `./data` 是否存在且属主 `1000:1000` |
@@ -329,7 +328,7 @@ curl -s -b ac.jar http://<AC_IP>:8090/api/v1/devices
 | `sync_state=rollback` | `sync_message`、`/etc/ac/backup/`、`logread`；多半是 BSS 或管理地址自检失败 |
 | 下发后 SSH 断开 | 管理地址迁移是否经过 `preflight`；防火墙 zone / dropbear 绑定（新版会自动修复） |
 | apply 成功但 11k 为空 | 是否做过第二次 repush |
-| 模板开了 11r 但徽章是灰的 | 能力徽章是运行时实测：等 agent 下一次心跳（探针缓存 5 分钟）；仍灰则 `cat /var/run/hostapd-*.conf` 确认每个 BSS 段都有 `ieee80211r=1`；跨 AP 漫游还要求各 AP 的 `mobility_domain` 一致 |
+| 模板开了 11r 但部分 BSS 未启用或待确认 | 点击设备页的 11r 徽章确认具体 SSID 和频段。探针缓存 5 分钟，之后随心跳更新。排查时检查对应 BSS 的运行配置是否包含 `FT-PSK` 或 `FT-SAE` 等 FT 密钥管理套件。同一 SSID 跨 AP 快速漫游还要求 `mobility_domain` 一致 |
 | 页面显示离线 | `last_seen_age` 是否超 90s；AP 系统时间是否漂移（签名校验依赖时间） |
 
 </details>

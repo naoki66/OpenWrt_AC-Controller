@@ -2,9 +2,11 @@ package agent
 
 import (
 	"context"
+	"encoding/hex"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,8 +23,8 @@ import (
 // hostapd actually exposes, so the UI can separate "configured" from "works".
 //
 // The answer changes only when hostapd restarts or a radio is rebuilt, and each
-// probe costs one ubus fork per BSS, so it is cached. A failed probe is cached
-// too: a broken ubus must not add a subprocess timeout to every heartbeat.
+// probe uses several ubus calls, so it is cached. A failed probe is cached too:
+// a broken ubus must not add a subprocess timeout to every heartbeat.
 const capsCacheTTL = 5 * time.Minute
 
 // capsCollector probes the hostapd ubus surface, cached for capsCacheTTL.
@@ -102,9 +104,29 @@ func (c *capsCollector) probe(ctx context.Context) *proto.WifiCaps {
 		return nil
 	}
 
-	caps := &proto.WifiCaps{BSS: len(names), K: true, V: true, R: true}
-	ft, md := c.ftScan()
+	caps := &proto.WifiCaps{BSS: len(names), K: true, V: true, R: true, FTBSS: make([]proto.WifiFTBSS, 0, len(names))}
+	ft := c.ftScan()
+	bsses, err := (netifdBSSReader{runner: c.Runner}).BSS(ctx)
+	if err != nil {
+		c.Log.Debug("caps: wireless status unavailable", "err", err)
+	}
+	wireless := make(map[string]bssInfo, len(bsses))
+	for _, bss := range bsses {
+		wireless[bss.Ifname] = bss
+	}
 	for _, ifname := range names {
+		bss := ft[ifname]
+		bss.Ifname = ifname
+		info := wireless[ifname]
+		bss.Band = info.Band
+		if info.SSID != "" {
+			bss.SSID = info.SSID
+		}
+		caps.FTBSS = append(caps.FTBSS, bss)
+		if bss.Enabled == nil || !*bss.Enabled {
+			caps.R = false
+		}
+
 		// The verbose listing is the only cheap way to see the method set. One
 		// failed BSS means "not every BSS supports it", which is exactly how the
 		// flag is defined; do not retry it here.
@@ -121,37 +143,33 @@ func (c *capsCollector) probe(ctx context.Context) *proto.WifiCaps {
 		if !strings.Contains(methods, "bss_transition_request") {
 			caps.V = false
 		}
-		// Same all-BSS semantics as K/V: one BSS without FT means the AP as a
-		// whole does not do 11r, since a roaming client may land on any BSS.
-		enabled, seen := ft[ifname]
-		if !seen || !enabled {
-			caps.R = false
-		}
 	}
 	if caps.R {
-		caps.MD = md
+		caps.MD = caps.FTBSS[0].MD
+		for _, bss := range caps.FTBSS[1:] {
+			if bss.MD != caps.MD {
+				caps.MD = ""
+				break
+			}
+		}
 	}
 	return caps
 }
 
 // ftScan reads the hostapd config files netifd generated for the running
 // daemon (/var/run/hostapd-<phy>.conf on OpenWrt) and maps every BSS to its
-// 802.11r setting. FT has no ubus method to probe — nothing in the ubus
-// surface changes with ieee80211r — so the generated config, the exact input
-// the running daemon was started with, is the closest thing to runtime truth.
-// The files change only when wifi is (re)configured, and the caller caches the
-// whole probe, so the read cost is amortised. An empty map means the configs
-// could not be read and 11r stays "not verified" (false).
+// 802.11r setting. OpenWrt translates the UCI ieee80211r option into FT key
+// management suites in the generated config. An absent section leaves the
+// interface's FT state unknown.
 //
 // A BSS section is introduced by "interface=" (first BSS of the phy) or
 // "bss=" (every following one); the FT options live inside that section.
-func (c *capsCollector) ftScan() (map[string]bool, string) {
+func (c *capsCollector) ftScan() map[string]proto.WifiFTBSS {
 	patterns := []string{
 		filepath.Join(c.confDir(), "hostapd-*.conf"),
 		filepath.Join(c.confDir(), "hostapd", "*.conf"),
 	}
-	ft := map[string]bool{}
-	md := ""
+	ft := map[string]proto.WifiFTBSS{}
 	var files []string
 	for _, p := range patterns {
 		matches, err := filepath.Glob(p)
@@ -163,7 +181,7 @@ func (c *capsCollector) ftScan() (map[string]bool, string) {
 	}
 	if len(files) == 0 {
 		c.Log.Debug("caps: no hostapd config files, 11r not verified")
-		return ft, md
+		return ft
 	}
 	for _, file := range files {
 		data, err := os.ReadFile(file)
@@ -171,32 +189,58 @@ func (c *capsCollector) ftScan() (map[string]bool, string) {
 			c.Log.Debug("caps: read hostapd config failed", "file", file, "err", err)
 			continue
 		}
-		cur := ""
-		for _, line := range strings.Split(string(data), "\n") {
-			line = strings.TrimSpace(line)
-			if name, ok := strings.CutPrefix(line, "interface="); ok {
-				cur = strings.TrimSpace(name)
-				continue
+		readFTBSSConfig(string(data), ft)
+	}
+	return ft
+}
+
+func readFTBSSConfig(data string, ft map[string]proto.WifiFTBSS) {
+	var bss proto.WifiFTBSS
+	var hasAKM, ftAKM, legacyFT bool
+	storeBSS := func() {
+		if bss.Ifname == "" {
+			return
+		}
+		enabled := ftAKM || (!hasAKM && legacyFT)
+		bss.Enabled = &enabled
+		if !enabled {
+			bss.MD = ""
+		}
+		ft[bss.Ifname] = bss
+	}
+	for _, line := range strings.Split(data, "\n") {
+		key, value, ok := strings.Cut(strings.TrimSuffix(line, "\r"), "=")
+		if !ok {
+			continue
+		}
+		switch strings.TrimSpace(key) {
+		case "interface", "bss":
+			storeBSS()
+			bss = proto.WifiFTBSS{Ifname: strings.TrimSpace(value)}
+			hasAKM, ftAKM, legacyFT = false, false, false
+		case "ssid":
+			bss.SSID = value
+		case "ssid2":
+			if ssid, err := strconv.Unquote(value); err == nil {
+				bss.SSID = ssid
+			} else if ssid, err := hex.DecodeString(value); err == nil {
+				bss.SSID = string(ssid)
 			}
-			if name, ok := strings.CutPrefix(line, "bss="); ok {
-				cur = strings.TrimSpace(name)
-				continue
-			}
-			if cur == "" {
-				continue
-			}
-			if val, ok := strings.CutPrefix(line, "ieee80211r="); ok {
-				ft[cur] = strings.TrimSpace(val) == "1"
-				continue
-			}
-			if val, ok := strings.CutPrefix(line, "mobility_domain="); ok {
-				if md == "" {
-					md = strings.TrimSpace(val)
+		case "ieee80211r":
+			legacyFT = strings.TrimSpace(value) == "1"
+		case "wpa_key_mgmt", "rsn_override_key_mgmt", "rsn_override_key_mgmt_2":
+			hasAKM = true
+			for _, akm := range strings.Fields(value) {
+				if strings.HasPrefix(akm, "FT-") {
+					ftAKM = true
+					break
 				}
 			}
+		case "mobility_domain":
+			bss.MD = strings.ToLower(strings.TrimSpace(value))
 		}
 	}
-	return ft, md
+	storeBSS()
 }
 
 // confDir returns the directory holding netifd's generated hostapd configs.

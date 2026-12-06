@@ -90,6 +90,12 @@ func Wireless(t model.Template, opts Options) ([]byte, error) {
 
 	radios := append([]model.Radio(nil), t.Radios...)
 	sort.SliceStable(radios, func(i, j int) bool { return radios[i].Index < radios[j].Index })
+	pathCounts := make(map[string]int, len(radios))
+	for _, radio := range radios {
+		if !radio.Disabled && radio.Path != "" {
+			pathCounts[radio.Path]++
+		}
+	}
 
 	var b strings.Builder
 	for _, r := range radios {
@@ -101,9 +107,12 @@ func Wireless(t model.Template, opts Options) ([]byte, error) {
 		if r.Path != "" {
 			option(&b, "path", r.Path)
 		}
-		// MT7996 puts all three phys behind one PCIe function; without the index
-		// netifd cannot tell them apart and binds every section to radio0.
-		option(&b, "radio", strconv.Itoa(r.Index))
+		// Multiple MT7996 phys share one path and need the explicit radio index.
+		// Single-radio phys on devices such as ath11k must not receive this
+		// option, which wifi-scripts interprets as a multi-link radio index.
+		if r.Path != "" && pathCounts[r.Path] > 1 {
+			option(&b, "radio", strconv.Itoa(r.Index))
+		}
 		option(&b, "band", r.Band)
 		channel := r.Channel
 		if channel == "" {

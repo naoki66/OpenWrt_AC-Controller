@@ -36,14 +36,27 @@ type Device struct {
 	// package has ever been produced.
 	ConfigRev int `json:"config_rev"`
 	// Internal binding snapshot used when committing a generated package.
-	EnrollmentID string `json:"-"`
+	EnrollmentID     string `json:"-"`
+	EnrollmentPublic string `json:"-"`
 	// AppliedRev is the newest revision the AP reported as applied.
 	AppliedRev int `json:"applied_rev"`
+	// ConfigSHA is the SHA-256 of the package generated for ConfigRev, and
+	// AppliedSHA is the digest the AP reported for AppliedRev. Revision numbers
+	// say which package should be running; the digests say whether the bytes
+	// actually match. Empty means "unknown" for both (a legacy row, a package
+	// trimmed from history, or an agent that predates the report).
+	ConfigSHA  string `json:"config_sha,omitempty"`
+	AppliedSHA string `json:"applied_sha,omitempty"`
 	// SyncState is the AP's own verdict on its last apply: idle/applied/
 	// rollback/failed. Empty means the AP has never reported.
 	SyncState   string `json:"sync_state"`
 	SyncMessage string `json:"sync_message,omitempty"`
 	SyncAt      int64  `json:"sync_at"`
+	// Drift reports that a file the controller wrote no longer matches the AP's
+	// copy (a local edit or a package upgrade). DriftFiles names them, comma
+	// separated ("wireless", "network"); the badge and tooltip use it directly.
+	Drift      bool   `json:"drift"`
+	DriftFiles string `json:"drift_files,omitempty"`
 	// NetworkParams is the per-unit layer-2 override as JSON (model.DeviceNetwork):
 	// bridge ports, per-VLAN ports and management addresses. Empty means the unit
 	// takes the template as written. Stored as text rather than columns because it
@@ -197,9 +210,12 @@ CREATE TABLE IF NOT EXISTS devices (
 	enrollment_public TEXT NOT NULL DEFAULT '',
 	enrollment_id TEXT NOT NULL DEFAULT '',
 	reset_generation INTEGER NOT NULL DEFAULT 0,
+	enrollment_released INTEGER NOT NULL DEFAULT 0,
 	template_id TEXT NOT NULL DEFAULT '',
 	config_rev INTEGER NOT NULL DEFAULT 0,
+	config_sha TEXT NOT NULL DEFAULT '',
 	applied_rev INTEGER NOT NULL DEFAULT 0,
+	applied_sha TEXT NOT NULL DEFAULT '',
 	sync_state TEXT NOT NULL DEFAULT '',
 	sync_message TEXT NOT NULL DEFAULT '',
 	sync_at INTEGER NOT NULL DEFAULT 0,
@@ -225,6 +241,8 @@ CREATE TABLE IF NOT EXISTS devices (
 	led_retry_count INTEGER NOT NULL DEFAULT 0,
 	led_retry_at INTEGER NOT NULL DEFAULT 0,
 	group_id   TEXT NOT NULL DEFAULT '',
+	drift      INTEGER NOT NULL DEFAULT 0,
+	drift_files TEXT NOT NULL DEFAULT '',
 	last_seen  INTEGER NOT NULL DEFAULT 0,
 	created_at INTEGER NOT NULL DEFAULT 0
 );
@@ -408,6 +426,7 @@ CREATE TABLE IF NOT EXISTS packages (
 	created_at INTEGER NOT NULL,
 	sha256     TEXT NOT NULL,
 	size       INTEGER NOT NULL,
+	files      TEXT NOT NULL DEFAULT '',
 	blob       BLOB NOT NULL,
 	PRIMARY KEY (mac, rev)
 );
@@ -457,9 +476,12 @@ CREATE TABLE IF NOT EXISTS settings (
 		{"enrollment_public", `ALTER TABLE devices ADD COLUMN enrollment_public TEXT NOT NULL DEFAULT ''`},
 		{"enrollment_id", `ALTER TABLE devices ADD COLUMN enrollment_id TEXT NOT NULL DEFAULT ''`},
 		{"reset_generation", `ALTER TABLE devices ADD COLUMN reset_generation INTEGER NOT NULL DEFAULT 0`},
+		{"enrollment_released", `ALTER TABLE devices ADD COLUMN enrollment_released INTEGER NOT NULL DEFAULT 0`},
 		{"agent_version", `ALTER TABLE devices ADD COLUMN agent_version TEXT NOT NULL DEFAULT ''`},
 		{"config_rev", `ALTER TABLE devices ADD COLUMN config_rev INTEGER NOT NULL DEFAULT 0`},
+		{"config_sha", `ALTER TABLE devices ADD COLUMN config_sha TEXT NOT NULL DEFAULT ''`},
 		{"applied_rev", `ALTER TABLE devices ADD COLUMN applied_rev INTEGER NOT NULL DEFAULT 0`},
+		{"applied_sha", `ALTER TABLE devices ADD COLUMN applied_sha TEXT NOT NULL DEFAULT ''`},
 		{"sync_state", `ALTER TABLE devices ADD COLUMN sync_state TEXT NOT NULL DEFAULT ''`},
 		{"sync_message", `ALTER TABLE devices ADD COLUMN sync_message TEXT NOT NULL DEFAULT ''`},
 		{"sync_at", `ALTER TABLE devices ADD COLUMN sync_at INTEGER NOT NULL DEFAULT 0`},
@@ -486,6 +508,8 @@ CREATE TABLE IF NOT EXISTS settings (
 		{"led_retry_at", `ALTER TABLE devices ADD COLUMN led_retry_at INTEGER NOT NULL DEFAULT 0`},
 		{"group_id", `ALTER TABLE devices ADD COLUMN group_id TEXT NOT NULL DEFAULT ''`},
 		{"radio_overrides", `ALTER TABLE devices ADD COLUMN radio_overrides TEXT NOT NULL DEFAULT ''`},
+		{"drift", `ALTER TABLE devices ADD COLUMN drift INTEGER NOT NULL DEFAULT 0`},
+		{"drift_files", `ALTER TABLE devices ADD COLUMN drift_files TEXT NOT NULL DEFAULT ''`},
 	} {
 		if err := s.addColumnIfMissing(ctx, "devices", col.name, col.ddl); err != nil {
 			return err
@@ -508,6 +532,13 @@ CREATE TABLE IF NOT EXISTS settings (
 	// deployments; samples written before it exist keep the default ''.
 	if err := s.addColumnIfMissing(ctx, "radio_samples", "country",
 		`ALTER TABLE radio_samples ADD COLUMN country TEXT NOT NULL DEFAULT ''`); err != nil {
+		return err
+	}
+
+	// packages learned to record which uci files a revision carried. Rows
+	// written before that keep '', which the history view renders as "unknown".
+	if err := s.addColumnIfMissing(ctx, "packages", "files",
+		`ALTER TABLE packages ADD COLUMN files TEXT NOT NULL DEFAULT ''`); err != nil {
 		return err
 	}
 
@@ -601,8 +632,8 @@ ON CONFLICT(mac) DO UPDATE SET
 }
 
 // RegisterEnrollment claims a new MAC for this device key or refreshes the
-// same claim. Even an unapproved claim cannot replace a different key or a
-// legacy device; approving a request always refers to the same identity.
+// same claim. Replacing an identity requires an explicit operator release;
+// an ordinary pending claim cannot replace another pending claim's key.
 func (s *Store) RegisterEnrollment(ctx context.Context, d Device, public, id string, generation int64) (bool, error) {
 	now := time.Now().Unix()
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -612,8 +643,9 @@ func (s *Store) RegisterEnrollment(ctx context.Context, d Device, public, id str
 	defer tx.Rollback()
 	var previousKey, previousID string
 	var previousGeneration int64
-	err = tx.QueryRowContext(ctx, `SELECT enrollment_public, enrollment_id, reset_generation FROM devices WHERE mac = ?`, d.MAC).
-		Scan(&previousKey, &previousID, &previousGeneration)
+	var released bool
+	err = tx.QueryRowContext(ctx, `SELECT enrollment_public, enrollment_id, reset_generation, enrollment_released FROM devices WHERE mac = ?`, d.MAC).
+		Scan(&previousKey, &previousID, &previousGeneration, &released)
 	reset := false
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
@@ -624,6 +656,11 @@ func (s *Store) RegisterEnrollment(ctx context.Context, d Device, public, id str
 		// row whose binding an operator deliberately cleared. Either way the
 		// incoming claim is the only identity on file, so accept it no matter
 		// what generation it carries.
+	case released && (previousKey != public || previousID != id):
+		// Release authorizes one replacement even when a reflash lost both
+		// the device key and the reset counter. Keep the old credentials until
+		// replacement so an unchanged AP can still send pending heartbeats.
+		reset = true
 	case previousKey != public || generation < previousGeneration:
 		return false, nil
 	case generation == previousGeneration:
@@ -645,8 +682,10 @@ ON CONFLICT(mac) DO UPDATE SET
 	agent_version = COALESCE(NULLIF(excluded.agent_version, ''), devices.agent_version),
 	hostname = COALESCE(NULLIF(excluded.hostname, ''), devices.hostname),
 	ip = excluded.ip, last_seen = excluded.last_seen,
-	state = CASE WHEN devices.enrollment_id <> excluded.enrollment_id THEN 'pending' ELSE devices.state END,
-	template_id = CASE WHEN devices.enrollment_id <> excluded.enrollment_id THEN '' ELSE devices.template_id END,
+	state = CASE WHEN devices.enrollment_public <> excluded.enrollment_public OR devices.enrollment_id <> excluded.enrollment_id THEN 'pending' ELSE devices.state END,
+	template_id = CASE WHEN devices.enrollment_public <> excluded.enrollment_public OR devices.enrollment_id <> excluded.enrollment_id THEN '' ELSE devices.template_id END,
+	enrollment_released = CASE WHEN devices.enrollment_public <> excluded.enrollment_public OR devices.enrollment_id <> excluded.enrollment_id OR devices.reset_generation <> excluded.reset_generation THEN 0 ELSE devices.enrollment_released END,
+	enrollment_public = excluded.enrollment_public,
 	enrollment_id = excluded.enrollment_id, reset_generation = excluded.reset_generation`
 	if _, err := tx.ExecContext(ctx, q, d.MAC, d.Model, d.Firmware, d.AgentVersion, d.IP, d.Hostname, now, now, public, id, generation); err != nil {
 		return false, err
@@ -657,8 +696,8 @@ ON CONFLICT(mac) DO UPDATE SET
 WHERE mac = ? AND state = 'pending'`, now, d.MAC); err != nil {
 			return false, err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE devices SET applied_rev = 0, sync_state = '', sync_message = '', sync_at = 0,
-fw_target = '', fw_state = '', fw_message = '', fw_at = 0
+		if _, err := tx.ExecContext(ctx, `UPDATE devices SET applied_rev = 0, applied_sha = '', sync_state = '', sync_message = '', sync_at = 0,
+drift = 0, drift_files = '', fw_target = '', fw_state = '', fw_message = '', fw_at = 0
 WHERE mac = ?`, d.MAC); err != nil {
 			return false, err
 		}
@@ -688,12 +727,9 @@ var deleteDeviceStatements = []string{
 
 // DeleteDevice removes a device and its dependent rows in one transaction.
 //
-// This is the recovery path for an AP that was re-initialised outside the
-// controller (reflash, board swap): the controller kept the old enrollment
-// binding, a re-initialised AP holds a fresh device key and its reset
-// generation restarted at zero, so enrollment is rejected with 409 forever.
 // Deleting the record lets the next enrollment register as a new identity,
-// pending adoption as usual.
+// pending adoption as usual. Release also allows identity replacement while
+// preserving the device parameters, revision counter and history.
 func (s *Store) DeleteDevice(ctx context.Context, mac string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -728,18 +764,18 @@ WHERE mac = ? AND enrollment_id = ? AND state = 'adopted'`, SettingManagementKey
 }
 
 // deviceColumns keeps SELECT lists and Scan order in one place.
-const deviceColumns = `mac, model, firmware, agent_version, ip, hostname, state, template_id, config_rev, enrollment_id, applied_rev, sync_state, sync_message, sync_at, steering, last_seen, created_at, network_params, radio_overrides, fw_target, fw_state, fw_message, fw_at, uptime, reboot_period_days, reboot_at, reboot_next_at, reboot_weekday, reboot_monthday, led_on_at, led_off_at, led_on_next_at, led_off_next_at, led_state, led_state_at, led_retry_count, led_retry_at, group_id, wifi_caps, steer_stats`
+const deviceColumns = `mac, model, firmware, agent_version, ip, hostname, state, template_id, config_rev, config_sha, enrollment_id, enrollment_public, applied_rev, applied_sha, sync_state, sync_message, sync_at, steering, last_seen, created_at, network_params, radio_overrides, fw_target, fw_state, fw_message, fw_at, uptime, reboot_period_days, reboot_at, reboot_next_at, reboot_weekday, reboot_monthday, led_on_at, led_off_at, led_on_next_at, led_off_next_at, led_state, led_state_at, led_retry_count, led_retry_at, group_id, wifi_caps, steer_stats, drift, drift_files`
 
 func scanDevice(row interface{ Scan(...any) error }) (Device, error) {
 	var d Device
 	err := row.Scan(&d.MAC, &d.Model, &d.Firmware, &d.AgentVersion, &d.IP, &d.Hostname,
-		&d.State, &d.TemplateID, &d.ConfigRev, &d.EnrollmentID, &d.AppliedRev,
+		&d.State, &d.TemplateID, &d.ConfigRev, &d.ConfigSHA, &d.EnrollmentID, &d.EnrollmentPublic, &d.AppliedRev, &d.AppliedSHA,
 		&d.SyncState, &d.SyncMessage, &d.SyncAt, &d.Steering, &d.LastSeen, &d.CreatedAt,
 		&d.NetworkParams, &d.RadioOverrides, &d.FwTarget, &d.FWState, &d.FWMessage, &d.FWAt, &d.Uptime,
 		&d.RebootPeriodDays, &d.RebootAt, &d.RebootNextAt, &d.RebootWeekday, &d.RebootMonthday,
 		&d.LEDOnAt, &d.LEDOffAt, &d.LEDOnNextAt, &d.LEDOffNextAt,
 		&d.LEDState, &d.LEDStateAt, &d.LEDRetryCount, &d.LEDRetryAt,
-		&d.GroupID, &d.WifiCaps, &d.SteerStats)
+		&d.GroupID, &d.WifiCaps, &d.SteerStats, &d.Drift, &d.DriftFiles)
 	return d, err
 }
 
@@ -779,7 +815,7 @@ func (s *Store) GetDevice(ctx context.Context, mac string) (Device, error) {
 
 // MarkAdopted assigns a template and records the revision just generated.
 func (s *Store) MarkAdopted(ctx context.Context, mac, templateID string, rev int) error {
-	const q = `UPDATE devices SET state = ?, template_id = ?, config_rev = ? WHERE mac = ?`
+	const q = `UPDATE devices SET state = ?, template_id = ?, config_rev = ?, enrollment_released = 0 WHERE mac = ?`
 	res, err := s.db.ExecContext(ctx, q, StateAdopted, templateID, rev, mac)
 	if err != nil {
 		return fmt.Errorf("adopt %s: %w", mac, err)
@@ -790,11 +826,12 @@ func (s *Store) MarkAdopted(ctx context.Context, mac, templateID string, rev int
 	return nil
 }
 
-// Release returns a device to pending. The revision counter is deliberately
-// kept: re-adopting continues from the last revision instead of restarting at 1,
+// Release returns a device to pending and authorizes one identity replacement.
+// The revision counter is deliberately kept: re-adopting continues from the
+// last revision instead of restarting at 1,
 // so an AP never sees two different packages sharing the same rev.
 func (s *Store) Release(ctx context.Context, mac string) error {
-	const q = `UPDATE devices SET state = ?, template_id = '',
+	const q = `UPDATE devices SET state = ?, template_id = '', enrollment_released = 1,
 		led_retry_count = 0, led_retry_at = 0
 		WHERE mac = ?`
 	res, err := s.db.ExecContext(ctx, q, StatePending, mac)
@@ -829,24 +866,32 @@ func (s *Store) SetConfigRev(ctx context.Context, mac string, rev int) error {
 // lower revision after a controller restore must be shown on that revision,
 // otherwise its sync card claims a version it no longer runs. The sync fields
 // only move when the AP actually reports an outcome.
-func (s *Store) RecordHello(ctx context.Context, mac string, appliedRev int, uptime int64, steering, syncState, syncMessage string) error {
+func (s *Store) RecordHello(ctx context.Context, mac string, appliedRev int, appliedSHA string, uptime int64, steering, syncState, syncMessage string, drift bool, driftFiles string) error {
 	const q = `
 UPDATE devices SET
 	applied_rev  = ?,
+	applied_sha  = CASE WHEN ? THEN ? ELSE applied_sha END,
 	uptime       = CASE WHEN ? > 0 THEN ? ELSE uptime END,
 	steering     = CASE WHEN ? <> '' THEN ? ELSE steering END,
 	sync_state   = CASE WHEN ? <> '' THEN ? ELSE sync_state END,
 	sync_message = CASE WHEN ? <> '' THEN ? ELSE sync_message END,
-	sync_at      = CASE WHEN ? <> '' THEN strftime('%s','now') ELSE sync_at END
+	sync_at      = CASE WHEN ? <> '' THEN strftime('%s','now') ELSE sync_at END,
+	drift        = ?,
+	drift_files  = ?
 WHERE mac = ?`
 	reported := syncState
+	// A reported digest always wins. rev 0 means "nothing applied", so any
+	// older digest is cleared rather than left paired with an empty revision.
+	reportedSHA := appliedSHA != "" || appliedRev == 0
 	res, err := s.db.ExecContext(ctx, q,
 		appliedRev,
+		reportedSHA, appliedSHA,
 		uptime, uptime,
 		steering, steering,
 		reported, syncState,
 		reported, syncMessage,
 		reported,
+		drift, driftFiles,
 		mac)
 	if err != nil {
 		return fmt.Errorf("record hello %s: %w", mac, err)

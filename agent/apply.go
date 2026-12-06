@@ -93,6 +93,10 @@ type ApplyResult struct {
 	// Empty means no address moved.
 	NewAddr        string
 	NetworkChanged bool
+	// Hashes records the digest of each file this apply left on disk, keyed by
+	// its UCI name. The agent persists them so a later local edit can be
+	// detected and reported instead of silently diverging.
+	Hashes map[string]string
 	// DHCPRestoreNeeded records that this apply turned DHCP/DNS off although it
 	// was running before. A watchdog revert must put it back, or the restored
 	// routed-mode config would come up without a DHCP server.
@@ -116,6 +120,9 @@ func (a *Applier) Apply(ctx context.Context, m bundle.Manifest, files map[string
 	curWireless, err := readFileOrEmpty(filepath.Join(a.ConfigDir, "wireless"))
 	if err != nil {
 		return ApplyResult{}, err
+	}
+	if err := validateWirelessRadioLayout(curWireless, string(wireless)); err != nil {
+		return ApplyResult{}, fmt.Errorf("apply: %w", err)
 	}
 	curNetwork, err := readFileOrEmpty(filepath.Join(a.ConfigDir, "network"))
 	if err != nil {
@@ -180,7 +187,14 @@ func (a *Applier) Apply(ctx context.Context, m bundle.Manifest, files map[string
 		pending[filepath.Join(a.ConfigDir, "network")] = mergedNetwork
 	}
 
-	res = ApplyResult{Rev: m.Rev, NetworkChanged: networkChanged}
+	res = ApplyResult{
+		Rev:            m.Rev,
+		NetworkChanged: networkChanged,
+		Hashes:         map[string]string{"wireless": hashConfig(mergedWireless)},
+	}
+	if len(network) > 0 {
+		res.Hashes["network"] = hashConfig(mergedNetwork)
+	}
 	for path := range pending {
 		res.Files = append(res.Files, filepath.Base(path))
 	}
@@ -250,9 +264,23 @@ func (a *Applier) Apply(ctx context.Context, m bundle.Manifest, files map[string
 
 	// After a network change, the bridge VLAN devices are rebuilt asynchronously.
 	// hostapd must not be asked to start until they are back.
+	//
+	// A reload is not enough when vlan_filtering toggles on an existing bridge:
+	// netifd leaves every interface built on br-lan.N at NO_DEVICE and a second
+	// reload does not help. Reproduced on an XR1710G moving from the flat AP
+	// bridge to the controller's VLAN fabric: br-lan.3/4/5 never appeared, so the
+	// BSSes would have been attached to missing devices. A full restart recreates
+	// the bridge and its VLAN devices. Only this one-time transition pays the
+	// brief link blip; every later apply still uses a reload.
 	if networkChanged {
-		if _, err := a.Runner.Run(ctx, "ubus", "call", "network", "reload"); err != nil {
-			return res, fmt.Errorf("apply: network reload failed: %w", err)
+		cmd := []string{"ubus", "call", "network", "reload"}
+		verb := "reload"
+		if ucimerge.VLANFilteringChanged(curNetwork, mergedNetwork) {
+			cmd = []string{"/etc/init.d/network", "restart"}
+			verb = "restart"
+		}
+		if _, err := a.Runner.Run(ctx, cmd[0], cmd[1:]...); err != nil {
+			return res, fmt.Errorf("apply: network %s failed: %w", verb, err)
 		}
 		if err := a.waitForNetdevs(ctx, ucimerge.Netdevs(mergedNetwork)); err != nil {
 			return res, fmt.Errorf("apply: %w", err)
@@ -329,6 +357,40 @@ func (a *Applier) Apply(ctx context.Context, m bundle.Manifest, files map[string
 
 	a.Log.Info("revision applied", "rev", m.Rev, "files", res.Files, "bss", len(expected), "backup", backupDir)
 	return res, nil
+}
+
+// validateWirelessRadioLayout rejects a template whose fixed radio names map
+// a band onto a different local hardware radio. Applying that file would
+// replace working wifi-device sections and can leave every BSS down.
+func validateWirelessRadioLayout(existing, incoming string) error {
+	localBands := make(map[string]string)
+	for _, section := range ucimerge.Parse(existing).Sections {
+		if section.Type == "wifi-device" && section.Name != "" {
+			localBands[section.Name] = sectionUCIOption(section, "band")
+		}
+	}
+	for _, section := range ucimerge.Parse(incoming).Sections {
+		if section.Type != "wifi-device" || section.Name == "" {
+			continue
+		}
+		localBand := localBands[section.Name]
+		desiredBand := sectionUCIOption(section, "band")
+		if localBand != "" && desiredBand != "" && localBand != desiredBand {
+			return fmt.Errorf("radio layout is incompatible: %s is configured for %s but the template assigns %s", section.Name, localBand, desiredBand)
+		}
+	}
+	return nil
+}
+
+func sectionUCIOption(section ucimerge.Section, key string) string {
+	prefix := "option " + key + " "
+	for _, line := range section.Lines {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, prefix) {
+			return strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, prefix)), "'\"")
+		}
+	}
+	return ""
 }
 
 // validateStagedUCI uses the device's parser without changing live UCI state.

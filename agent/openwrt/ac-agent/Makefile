@@ -10,18 +10,7 @@
 #
 #   src-link ac_agent /path/to/ac-controller/agent/openwrt
 #
-# The agent is compiled from the repository's git source, not from a prebuilt
-# binary. PKG_SOURCE_VERSION follows the default branch instead of pinning a
-# commit, so a fresh feed build picks up the latest agent code without any
-# Makefile edit. To reproduce an older build, override PKG_SOURCE_VERSION
-# locally with a full commit SHA (make ... PKG_SOURCE_VERSION=<sha>).
-#
-# Two consequences of a moving branch:
-#   * include/download.mk names the source tarball <name>-<PKG_VERSION>.tar.zst,
-#     so an existing dl/ cache is reused verbatim. Bump PKG_VERSION /
-#     PKG_RELEASE when releasing, or delete dl/ac-agent-*.tar.zst to force a
-#     fresh clone of main.
-#   * PKG_MIRROR_HASH must stay "skip": the tarball content is not reproducible.
+# The release archive is shared with ac-controller and verified before unpacking.
 #
 # This package needs the packages feed for golang-package.mk, and the buildroot's
 # Go must satisfy the go directive in go.mod. Older SDKs ship an older Go and
@@ -30,35 +19,26 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=ac-agent
-PKG_VERSION:=0.3.0
-PKG_RELEASE:=3
+PKG_VERSION:=0.3.2
+PKG_RELEASE:=1
 PKG_LICENSE:=MIT
 PKG_LICENSE_FILES:=LICENSE
 PKG_MAINTAINER:=naoki66 <naoki66@163.com>
 
-PKG_SOURCE_PROTO:=git
-PKG_SOURCE_URL:=https://github.com/naoki66/OpenWrt_AC-Controller.git
-# Follow the default branch. With PKG_MIRROR_HASH=skip OpenWrt's fast GitHub
-# archive path is skipped, falling back to `git clone` + `git checkout main`,
-# which resolves to the branch tip on every fresh download.
-PKG_SOURCE_VERSION:=main
-# Mandatory for a moving ref: the tarball has no stable checksum.
-PKG_MIRROR_HASH:=skip
+PKG_SOURCE_VERSION:=63eb2e5f77421833e3d5ce423d4e9d1e78fe9a5e
+PKG_SOURCE:=openwrt-ac-controller-$(PKG_SOURCE_VERSION).tar.gz
+PKG_SOURCE_URL:=https://github.com/naoki66/OpenWrt_AC-Controller/releases/download/v0.7.9
+PKG_HASH:=cfe31c52bca8dde8fd319abf3f62bd39e0ca09e291be362c37e6b23d67f9e3d6
+UNPACK_CMD=gzip -dc $(DL_DIR)/$(PKG_SOURCE) | $(TAR) -xf - --strip-components=1 -C $(1)
 
 PKG_BUILD_DEPENDS:=golang/host
 PKG_BUILD_PARALLEL:=1
 
 GO_PKG:=github.com/naoki66/ac-controller
-# Import path, not a relative one: go runs from the .go_work GOPATH root and
-# resolves the module through the go.mod in PKG_BUILD_DIR. The agent main
-# package lives at agent/cmd/acagent and the version package at shared/version
-# on the main branch.
 GO_PKG_BUILD_PKG:=github.com/naoki66/ac-controller/agent/cmd/acagent
-# Commit is deliberately not injected: with a moving branch there is no stable
-# hash at Makefile parse time. Each release ships build-info.txt with the exact
-# commit that produced the published packages.
 GO_PKG_LDFLAGS_X:= \
-	github.com/naoki66/ac-controller/shared/version.Version=$(PKG_VERSION)
+	github.com/naoki66/ac-controller/shared/version.Version=$(PKG_VERSION) \
+	github.com/naoki66/ac-controller/shared/version.Commit=$(PKG_SOURCE_VERSION)
 ifneq ($(strip $(AC_CONTROLLER_PUBKEY)),)
 GO_PKG_LDFLAGS_X += github.com/naoki66/ac-controller/agent.FirmwareControllerKey=$(AC_CONTROLLER_PUBKEY)
 endif

@@ -8,6 +8,7 @@ name: Docker Image (Docker Hub + GHCR)
 #                         GHCR（GITHUB_TOKEN 内置凭据，恒可用）与 Docker Hub
 #                         （需仓库 Secrets 配置 DOCKERHUB_USERNAME/DOCKERHUB_TOKEN，
 #                         未配置时自动跳过 Docker Hub，只推 GHCR）
+#   push 发布标签 v*   -> 构建并推送同名版本镜像
 #   workflow_dispatch  -> 手动构建
 #     publish = none：只构建验证（amd64），不登录、不推送
 #     publish = push：按 tag 输入构建双架构并推送到 Docker Hub 与 GHCR
@@ -20,6 +21,8 @@ on:
   push:
     branches:
       - main
+    tags:
+      - 'v*'
     paths-ignore:
       - '**.md'
       - 'agent/openwrt/**'
@@ -56,7 +59,7 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Build metadata
         id: meta
@@ -73,6 +76,9 @@ jobs:
           # 标签没有版本含义，改用 日期-短sha，否则系统页会一直显示
           # "latest"，看不出实际是哪次构建。
           base="$INPUT_TAG"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            base="$GITHUB_REF_NAME"
+          fi
           if [ -z "$base" ]; then
             base=latest
           fi
@@ -98,7 +104,9 @@ jobs:
             {
               echo "docker_tags<<EOF"
               echo "${{ env.IMAGE }}:$base"
-              echo "${{ env.IMAGE }}:sha-${GITHUB_SHA::7}"
+              if [ "$GITHUB_REF_TYPE" != "tag" ]; then
+                echo "${{ env.IMAGE }}:sha-${GITHUB_SHA::7}"
+              fi
               echo "EOF"
             } >> "$GITHUB_OUTPUT"
           else
@@ -108,7 +116,9 @@ jobs:
           {
             echo "ghcr_tags<<EOF"
             echo "${{ env.GHCR_IMAGE }}:$base"
-            echo "${{ env.GHCR_IMAGE }}:sha-${GITHUB_SHA::7}"
+            if [ "$GITHUB_REF_TYPE" != "tag" ]; then
+              echo "${{ env.GHCR_IMAGE }}:sha-${GITHUB_SHA::7}"
+            fi
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 

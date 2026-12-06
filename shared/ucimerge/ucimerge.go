@@ -157,6 +157,7 @@ type Options struct {
 func Merge(existing, incoming string, opts Options) string {
 	cur := Parse(existing)
 	add := Parse(incoming)
+	preserveWifiDeviceBindings(cur.Sections, add.Sections)
 
 	disable := map[string]bool{}
 	for _, t := range opts.DisableTypes {
@@ -209,6 +210,40 @@ func Merge(existing, incoming string, opts Options) string {
 	}
 	out.Sections = append(out.Sections, add.Sections...)
 	return out.Render()
+}
+
+// preserveWifiDeviceBindings keeps the AP's hardware-specific path and radio
+// index when a template leaves those fields unspecified. Templates describe
+// wireless intent, while these bindings identify the AP's actual phys.
+func preserveWifiDeviceBindings(existing, incoming []Section) {
+	local := make(map[string]Section)
+	for _, section := range existing {
+		if section.Type == "wifi-device" && section.Name != "" {
+			local[section.Name] = section
+		}
+	}
+	for i := range incoming {
+		section := &incoming[i]
+		if section.Type != "wifi-device" || section.Name == "" {
+			continue
+		}
+		previous, ok := local[section.Name]
+		if !ok {
+			continue
+		}
+		path := section.option("path")
+		samePath := path == "" || path == previous.option("path")
+		for _, key := range []string{"path", "radio"} {
+			if key == "radio" && !samePath {
+				continue
+			}
+			if section.option(key) == "" {
+				if value := previous.option(key); value != "" {
+					section.Lines = append(section.Lines, "\toption "+key+" '"+value+"'")
+				}
+			}
+		}
+	}
 }
 
 // withDisabled returns a copy of the section with `option disabled '1'` set,
@@ -306,6 +341,53 @@ func bridgePorts(f File) map[string]bool {
 		}
 	}
 	return ports
+}
+
+// BridgeVLANFiltering reports, for every bridge device in the file, whether
+// bridge VLAN filtering is enabled. A missing option counts as disabled, which
+// is what netifd does.
+//
+// The agent uses this to tell an ordinary reload apart from a flat-bridge to
+// VLAN-bridge transition. `ubus call network reload` cannot rebuild the bridge
+// VLAN devices for the latter: the interfaces built on br-lan.N stay NO_DEVICE
+// and never recover, so a following `wifi reload` attaches their BSSes to
+// devices that do not exist. Observed on a flat-bridge XR1710G receiving its
+// first VLAN template: reload left br-lan.3/4/5 missing even after a second
+// reload, while a full network restart created all of them.
+func BridgeVLANFiltering(content string) map[string]bool {
+	out := map[string]bool{}
+	for _, s := range Parse(content).Sections {
+		if s.Type != "device" || s.option("type") != "bridge" {
+			continue
+		}
+		name := s.option("name")
+		if name == "" {
+			continue
+		}
+		switch s.option("vlan_filtering") {
+		case "1", "true", "yes", "on":
+			out[name] = true
+		default:
+			out[name] = false
+		}
+	}
+	return out
+}
+
+// VLANFilteringChanged reports whether any bridge switched its vlan_filtering
+// setting between two revisions of /etc/config/network.
+func VLANFilteringChanged(before, after string) bool {
+	b := BridgeVLANFiltering(before)
+	a := BridgeVLANFiltering(after)
+	if len(b) != len(a) {
+		return true
+	}
+	for name, on := range a {
+		if prev, ok := b[name]; !ok || prev != on {
+			return true
+		}
+	}
+	return false
 }
 
 // Validate checks that a rendered file is structurally sane before it is written

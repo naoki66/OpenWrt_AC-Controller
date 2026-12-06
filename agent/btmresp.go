@@ -168,6 +168,12 @@ func (l *btmListener) follow(ctx context.Context, ifname string) {
 		return
 	}
 	defer os.Remove(localDir)
+	// hostapd may run as the unprivileged `network` user. It must be able to
+	// traverse this directory to deliver events to the agent's local socket.
+	if err := os.Chmod(localDir, 0o711); err != nil {
+		l.Log.Warn("btm listener: make local socket directory accessible failed", "err", err)
+		return
+	}
 	local := filepath.Join(localDir, "ctrl")
 	defer os.Remove(local)
 	remote := filepath.Join(l.dir(), ifname)
@@ -182,6 +188,15 @@ func (l *btmListener) follow(ctx context.Context, ifname string) {
 				return
 			}
 			continue
+		}
+		// Linux checks write permission on a pathname Unix datagram socket when
+		// another user sends to it. ATTACH is sent by read(), so grant access
+		// before the hostapd event stream starts.
+		if err := os.Chmod(local, 0o666); err != nil {
+			_ = conn.Close()
+			_ = os.Remove(local)
+			l.Log.Warn("btm listener: make local socket writable failed", "err", err)
+			return
 		}
 
 		l.mu.Lock()

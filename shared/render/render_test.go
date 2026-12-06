@@ -136,6 +136,28 @@ func TestManagedSectionNames(t *testing.T) {
 	}
 }
 
+func TestWirelessRadioIndexOnlyForSharedPath(t *testing.T) {
+	tpl := sampleTemplate()
+	tpl.Radios[0].Path = "platform/radio0"
+	tpl.Radios[1].Path = "platform/radio1"
+	out, err := Wireless(tpl, Options{})
+	if err != nil {
+		t.Fatalf("render distinct paths: %v", err)
+	}
+	if strings.Contains(string(out), "option radio ") {
+		t.Errorf("single-radio phys received a radio index:\n%s", out)
+	}
+
+	tpl.Radios[1].Path = tpl.Radios[0].Path
+	out, err = Wireless(tpl, Options{})
+	if err != nil {
+		t.Fatalf("render shared path: %v", err)
+	}
+	if strings.Count(string(out), "option radio ") != 2 {
+		t.Errorf("shared multi-radio path should emit one index per radio:\n%s", out)
+	}
+}
+
 // The naming change is a migration, not just a rename: an AP that already runs
 // the prefixed sections must end up with exactly one radio0 and no ac_radio0,
 // and the surviving radio0 must be the enabled one.

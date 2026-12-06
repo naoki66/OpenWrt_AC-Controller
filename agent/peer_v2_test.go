@@ -391,5 +391,8 @@ func TestPeerResolveNetworkDevice(t *testing.T) {
 	if got := bus.resolveDevice(context.Background()); got != "br-lan" {
 		t.Errorf("resolved device = %q, want br-lan", got)
 	}
-
+	runner.replies["ubus call network.interface.lan status"] = `{"up":false,"l3_device":"br-lan"}`
+	if got := bus.resolveDevice(context.Background()); got != "" {
+		t.Errorf("resolved down device = %q, want empty", got)
+	}
 }

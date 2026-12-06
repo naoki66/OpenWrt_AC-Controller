@@ -18,6 +18,7 @@ type capsRunner struct {
 	listErr   error
 	methods   map[string]string
 	methodErr map[string]bool
+	wireless  string
 	calls     int
 }
 
@@ -39,11 +40,14 @@ func (r *capsRunner) Run(_ context.Context, name string, args ...string) (string
 		}
 		return r.methods[obj], nil
 	}
+	if name == "ubus" && len(args) == 3 && args[0] == "call" && args[1] == "network.wireless" && args[2] == "status" {
+		return r.wireless, nil
+	}
 	return "", errors.New("unexpected command")
 }
 
 func capsFixture(list string, methods map[string]string) (*capsCollector, *capsRunner, *guardClock) {
-	r := &capsRunner{list: list, methods: methods, methodErr: map[string]bool{}}
+	r := &capsRunner{list: list, methods: methods, methodErr: map[string]bool{}, wireless: `{}`}
 	c := newCapsCollector(r, testLog())
 	clock := &guardClock{t: time.Unix(1793698800, 0)}
 	c.now = clock.now
@@ -70,15 +74,15 @@ func TestCapsCollectAllSupported(t *testing.T) {
 	if caps.BSS != 2 || !caps.K || !caps.V {
 		t.Fatalf("caps = %+v, want BSS 2 K/V true", *caps)
 	}
-	// Two listings plus one per BSS.
-	if runner.calls != 3 {
-		t.Fatalf("ubus calls = %d, want 3", runner.calls)
+	// One object listing, one wireless status call, and one listing per BSS.
+	if runner.calls != 4 {
+		t.Fatalf("ubus calls = %d, want 4", runner.calls)
 	}
 
 	// Inside the TTL the cached answer is returned without another probe.
 	c.Collect(context.Background())
-	if runner.calls != 3 {
-		t.Fatalf("cached probe made %d extra ubus calls", runner.calls-3)
+	if runner.calls != 4 {
+		t.Fatalf("cached probe made %d extra ubus calls", runner.calls-4)
 	}
 }
 
@@ -175,15 +179,14 @@ const ftConfTwoBSS = `driver=nl80211
 channel=36
 # Setup interface: phy0-ap0
 interface=phy0-ap0
-ssid2="Main"
-ieee80211r=1
+ssid=Main
 mobility_domain=ab12
-wpa_key_mgmt=FT-PSK
+wpa_key_mgmt=WPA-PSK FT-PSK
 # Setup interface: phy0-ap1
 bss=phy0-ap1
 ssid2="Guest"
-ieee80211r=1
-wpa_key_mgmt=FT-PSK
+mobility_domain=AB12
+rsn_override_key_mgmt=SAE FT-SAE
 `
 
 func TestCapsFTEnabledEveryBSS(t *testing.T) {
@@ -204,19 +207,28 @@ func TestCapsFTEnabledEveryBSS(t *testing.T) {
 	if caps.MD != "ab12" {
 		t.Fatalf("MD = %q, want the mobility domain from the config", caps.MD)
 	}
+	if caps.FTBSS[0].SSID != "Main" || caps.FTBSS[1].SSID != "Guest" {
+		t.Fatalf("FTBSS = %+v, want SSIDs from the hostapd config", caps.FTBSS)
+	}
 }
 
 func TestCapsFTPartialBSS(t *testing.T) {
-	c, _, _ := capsFixture("hostapd.phy0-ap0\nhostapd.phy0-ap1\n", map[string]string{
+	c, runner, _ := capsFixture("hostapd.phy0-ap0\nhostapd.phy1-ap0\n", map[string]string{
 		"phy0-ap0": fullMethods,
-		"phy0-ap1": fullMethods,
 	})
+	runner.methodErr["phy1-ap0"] = true
+	runner.wireless = `{
+		"radio0":{"config":{"band":"5g"},"interfaces":[{"ifname":"phy0-ap0","config":{"ssid":"Main"}}]},
+		"radio1":{"config":{"band":"2g"},"interfaces":[{"ifname":"phy1-ap0","config":{"ssid":"Main"}}]}
+	}`
 	c.ConfDir = t.TempDir()
 	ftConf(t, c.ConfDir, "hostapd-phy0.conf", `driver=nl80211
 interface=phy0-ap0
-ieee80211r=1
-bss=phy0-ap1
-ieee80211r=0
+wpa_key_mgmt=WPA-PSK FT-PSK
+mobility_domain=ab12
+`)
+	ftConf(t, c.ConfDir, "hostapd-phy1.conf", `interface=phy1-ap0
+wpa_key_mgmt=WPA-PSK
 `)
 
 	caps := c.Collect(context.Background())
@@ -227,7 +239,16 @@ ieee80211r=0
 		t.Fatal("R must be false when one BSS disables 11r")
 	}
 	if caps.MD != "" {
-		t.Fatalf("MD = %q, want empty when 11r is not verified", caps.MD)
+		t.Fatalf("MD = %q, want empty for mixed FT status", caps.MD)
+	}
+	if len(caps.FTBSS) != 2 {
+		t.Fatalf("FTBSS = %+v, want two BSS records", caps.FTBSS)
+	}
+	if bss := caps.FTBSS[0]; bss.Enabled == nil || !*bss.Enabled || bss.SSID != "Main" || bss.Band != "5g" || bss.MD != "ab12" {
+		t.Fatalf("5 GHz BSS = %+v, want Main with FT enabled and MD ab12", bss)
+	}
+	if bss := caps.FTBSS[1]; bss.Enabled == nil || *bss.Enabled || bss.SSID != "Main" || bss.Band != "2g" || bss.MD != "" {
+		t.Fatalf("2.4 GHz BSS = %+v, want Main with FT disabled and no MD", bss)
 	}
 }
 
@@ -249,6 +270,9 @@ func TestCapsFTNoConfigFiles(t *testing.T) {
 	if !caps.K || !caps.V {
 		t.Fatalf("caps = %+v, K/V probing must be unaffected", *caps)
 	}
+	if len(caps.FTBSS) != 1 || caps.FTBSS[0].Enabled != nil {
+		t.Fatalf("FTBSS = %+v, want one unverified BSS", caps.FTBSS)
+	}
 }
 
 func TestCapsFTBSSMissingFromConfig(t *testing.T) {
@@ -269,5 +293,19 @@ ieee80211r=1
 	}
 	if caps.R {
 		t.Fatal("R must be false when a BSS cannot be found in any config")
+	}
+	if len(caps.FTBSS) != 2 || caps.FTBSS[0].Enabled == nil || !*caps.FTBSS[0].Enabled || caps.FTBSS[1].Enabled != nil {
+		t.Fatalf("FTBSS = %+v, want one enabled BSS and one unverified BSS", caps.FTBSS)
+	}
+}
+
+func TestCapsFTDifferentMobilityDomains(t *testing.T) {
+	c, _, _ := capsFixture("hostapd.phy0-ap0\nhostapd.phy0-ap1\n", nil)
+	c.ConfDir = t.TempDir()
+	ftConf(t, c.ConfDir, "hostapd-phy0.conf", strings.Replace(ftConfTwoBSS, "AB12", "cd34", 1))
+
+	caps := c.Collect(context.Background())
+	if !caps.R || caps.MD != "" || caps.FTBSS[0].MD != "ab12" || caps.FTBSS[1].MD != "cd34" {
+		t.Fatalf("caps = %+v, want two enabled BSSs with separate mobility domains", caps)
 	}
 }

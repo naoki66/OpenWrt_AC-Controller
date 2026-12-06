@@ -45,17 +45,18 @@ type PeerBus struct {
 	// Secret is the shared site key. Empty disables authentication.
 	Secret string
 	// Network is the logical OpenWrt network carrying AP-to-AP traffic, not a
-	// device name. It is resolved to l3_device before the IPv6 socket is bound.
+	// device name. Both transports bind to its resolved l3_device.
 	Network string
-	// Runner is used to resolve the logical network through ubus. Nil means
-	// "skip IPv6 and use the IPv4 fallback".
+	// Runner resolves the logical network through ubus.
 	Runner Runner
 
+	bindMu       sync.Mutex
 	mu           sync.Mutex
 	conn         *net.UDPConn
 	transport    string
 	device       string
-	group        net.IP
+	ifindex      int
+	targets      []*net.UDPAddr
 	peers        map[string]peerEntry
 	replay       map[string]*peerReplay
 	parts        map[string]*nrAssembly
@@ -149,11 +150,9 @@ func NewPeerBusWithOptions(opt PeerOptions) *PeerBus {
 	}
 }
 
-// Start binds the peer socket and begins collecting announcements. IPv6
-// link-local multicast is preferred; if the management network has no usable
-// IPv6 interface, the bus falls back to the original IPv4 broadcast. A port
-// already in use is reported so the agent can continue without peer
-// coordination rather than fail the provisioning loop.
+const peerRebindInterval = 10 * time.Second
+
+// Start resolves the coordination interface and starts collecting announcements.
 func (b *PeerBus) Start(ctx context.Context) error {
 	if b == nil || b.Port <= 0 {
 		return nil
@@ -162,59 +161,163 @@ func (b *PeerBus) Start(ctx context.Context) error {
 		b.Log.Warn("peer authentication disabled; set the shared secret on an untrusted segment")
 	}
 
-	if device := b.resolveDevice(ctx); device != "" {
+	return b.rebind(ctx)
+}
+
+// watchNetwork also runs while controller heartbeats back off. It covers
+// netifd reloads, rollbacks and a coordination interface that comes up late.
+func (b *PeerBus) watchNetwork(ctx context.Context) {
+	ticker := time.NewTicker(peerRebindInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := b.rebind(ctx); err != nil && ctx.Err() == nil && b.Log != nil {
+				b.Log.Debug("peer coordination waiting for network", "network", b.Network, "err", err)
+			}
+		}
+	}
+}
+
+func (b *PeerBus) rebind(ctx context.Context) error {
+	if b.Port <= 0 {
+		return nil
+	}
+	b.bindMu.Lock()
+	defer b.bindMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if b.Network == "" {
+		// The original unscoped transport is available to callers without a
+		// configured network. The OpenWrt agent always selects a network.
+		if b.bindingMatches("ipv4", "", 0) {
+			return nil
+		}
+		conn, err := net.ListenUDP("udp4", &net.UDPAddr{Port: b.Port})
+		if err != nil {
+			return err
+		}
+		b.setBinding(ctx, conn, "ipv4", "", 0, nil)
+		return nil
+	}
+
+	device := b.resolveDevice(ctx)
+	iface, err := net.InterfaceByName(device)
+	if err != nil || iface.Flags&net.FlagUp == 0 {
+		b.setBinding(ctx, nil, "", "", 0, nil)
+		return fmt.Errorf("coordination network %q is down or has no device", b.Network)
+	}
+	addrs, err := iface.Addrs()
+	if err != nil {
+		b.setBinding(ctx, nil, "", "", 0, nil)
+		return err
+	}
+	var ipv6, ipv4HostRoute bool
+	var broadcasts []*net.UDPAddr
+	for _, addr := range addrs {
+		ipnet, ok := addr.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		if ipnet.IP.To4() == nil && ipnet.IP.IsLinkLocalUnicast() {
+			ipv6 = true
+		}
+		prefix, bits := ipnet.Mask.Size()
+		if bits == 32 && prefix >= 31 {
+			ipv4HostRoute = true
+			continue
+		}
+		if target := subnetBroadcast(ipnet, b.Port); target != nil {
+			broadcasts = append(broadcasts, target)
+		}
+	}
+	// On /31 and /32 networks the socket can use the limited broadcast.
+	// SO_BINDTODEVICE confines it to the configured interface.
+	if ipv4HostRoute && len(broadcasts) == 0 {
+		broadcasts = append(broadcasts, &net.UDPAddr{IP: net.IPv4bcast, Port: b.Port})
+	}
+	if ipv6 && b.bindingMatches("ipv6", device, iface.Index) {
+		return nil
+	}
+	// Release the stale socket before opening another one on the same port.
+	keepIPv4 := len(broadcasts) > 0 && b.bindingMatches("ipv4", device, iface.Index)
+	if !keepIPv4 {
+		b.setBinding(ctx, nil, "", "", 0, nil)
+	}
+	if ipv6 {
 		conn, err := listenPeerMulticast(b.Port, device, proto.PeerGroup)
 		if err == nil {
-			group := net.ParseIP(proto.PeerGroup)
-			b.mu.Lock()
-			b.conn = conn
-			b.transport = "ipv6"
-			b.device = device
-			b.group = group
-			b.mu.Unlock()
-			if b.Log != nil {
-				b.Log.Info("peer coordination listening", "transport", "ipv6-multicast",
-					"device", device, "group", proto.PeerGroup, "port", b.Port)
-			}
-			go b.readLoop(ctx, conn)
+			target := &net.UDPAddr{IP: net.ParseIP(proto.PeerGroup), Port: b.Port, Zone: device}
+			b.setBinding(ctx, conn, "ipv6", device, iface.Index, []*net.UDPAddr{target})
 			return nil
 		}
 		if b.Log != nil {
-			b.Log.Warn("IPv6 peer multicast unavailable, falling back to IPv4 broadcast",
-				"device", device, "err", err)
+			b.Log.Debug("peer multicast unavailable", "device", device, "err", err)
 		}
 	}
-
-	conn, err := net.ListenUDP("udp4", &net.UDPAddr{Port: b.Port})
+	if len(broadcasts) == 0 {
+		return fmt.Errorf("coordination device %q has no usable multicast or broadcast address", device)
+	}
+	if keepIPv4 {
+		b.mu.Lock()
+		b.targets = broadcasts
+		b.mu.Unlock()
+		return nil
+	}
+	conn, err := listenPeerBroadcast(b.Port, device)
 	if err != nil {
 		return err
 	}
-	b.mu.Lock()
-	b.conn = conn
-	b.transport = "ipv4"
-	b.group = nil
-	b.mu.Unlock()
-	if b.Log != nil {
-		b.Log.Info("peer coordination listening", "transport", "ipv4-broadcast", "port", b.Port)
-	}
-	go b.readLoop(ctx, conn)
+	b.setBinding(ctx, conn, "ipv4", device, iface.Index, broadcasts)
 	return nil
+}
+
+func (b *PeerBus) bindingMatches(transport, device string, ifindex int) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.conn != nil && b.transport == transport && b.device == device && b.ifindex == ifindex
+}
+
+func (b *PeerBus) setBinding(ctx context.Context, conn *net.UDPConn, transport, device string, ifindex int, targets []*net.UDPAddr) {
+	b.mu.Lock()
+	previous := b.conn
+	if previous != nil {
+		_ = previous.Close()
+	}
+	b.conn, b.transport, b.device, b.ifindex, b.targets = conn, transport, device, ifindex, targets
+	b.lastAnnounce = time.Time{}
+	clear(b.peers)
+	clear(b.parts)
+	b.mu.Unlock()
+	if conn != nil {
+		if b.Log != nil {
+			b.Log.Info("peer coordination listening", "transport", transport, "device", device, "port", b.Port)
+		}
+		go b.readLoop(ctx, conn)
+	}
 }
 
 // resolveDevice maps peer_network (e.g. "lan") to its l3_device. A bare device
 // name is accepted too, which keeps the option usable on a hand-built image.
 func (b *PeerBus) resolveDevice(ctx context.Context) string {
-	if b == nil || b.Network == "" || b.Runner == nil {
+	if b == nil || b.Network == "" {
 		return ""
 	}
-	out, err := b.Runner.Run(ctx, "ubus", "call", "network.interface."+b.Network, "status")
-	if err == nil {
+	if b.Runner != nil {
+		out, err := b.Runner.Run(ctx, "ubus", "call", "network.interface."+b.Network, "status")
 		var st struct {
 			Up       bool   `json:"up"`
 			L3Device string `json:"l3_device"`
 		}
-		if json.Unmarshal([]byte(out), &st) == nil && st.Up && st.L3Device != "" {
-			return st.L3Device
+		if err == nil && json.Unmarshal([]byte(out), &st) == nil {
+			if st.Up {
+				return st.L3Device
+			}
+			return ""
 		}
 	}
 	if ifi, err := net.InterfaceByName(b.Network); err == nil {
@@ -228,13 +331,9 @@ func (b *PeerBus) Stop() {
 	if b == nil {
 		return
 	}
-	b.mu.Lock()
-	conn := b.conn
-	b.conn = nil
-	b.mu.Unlock()
-	if conn != nil {
-		_ = conn.Close()
-	}
+	b.bindMu.Lock()
+	defer b.bindMu.Unlock()
+	b.setBinding(context.Background(), nil, "", "", 0, nil)
 }
 
 func (b *PeerBus) readLoop(ctx context.Context, conn *net.UDPConn) {
@@ -252,14 +351,14 @@ func (b *PeerBus) readLoop(ctx context.Context, conn *net.UDPConn) {
 			// A closed socket is the normal shutdown path.
 			return
 		}
-		b.ingest(buf[:n])
+		b.ingest(buf[:n], conn)
 	}
 }
 
 // ingest verifies, validates and stores one announcement. Malformed messages
 // are dropped silently: a peer's bug must not spam the log, and the next
 // announcement fixes whatever was missed.
-func (b *PeerBus) ingest(body []byte) {
+func (b *PeerBus) ingest(body []byte, source ...*net.UDPConn) {
 	if len(body) == 0 || len(body) > proto.PeerMaxPacket {
 		return
 	}
@@ -300,6 +399,9 @@ func (b *PeerBus) ingest(body []byte) {
 	now := b.now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if len(source) != 0 && b.conn != source[0] {
+		return
+	}
 	if _, known := b.peers[mac]; !known && len(b.peers) >= proto.PeerMaxPeers {
 		return
 	}
@@ -464,16 +566,18 @@ func (b *PeerBus) Announce(state proto.PeerState) {
 	b.lastAnnounce = now
 	b.nrGen++
 	gen := b.nrGen
-	transport := b.transport
-	group := b.group
+	targets := b.targets
 	boot := b.boot
 	b.mu.Unlock()
+	if targets == nil {
+		targets = broadcastTargets(b.Port)
+	}
 
 	state.Boot = boot
 	state.TS = now.Unix()
 	state.V = proto.PeerVersion
-	b.sendNR(conn, transport, group, state, gen)
-	b.sendState(conn, transport, group, state)
+	b.sendNR(conn, targets, state, gen)
+	b.sendState(conn, targets, state)
 }
 
 // nrBase builds the header shared by every neighbour-report frame: the sender
@@ -497,7 +601,7 @@ func nrBase(state proto.PeerState) proto.PeerState {
 // sendNR splits the neighbour reports into frames that fit the IPv6 minimum
 // MTU. A busy AP with many BSSes then sends a few small frames instead of one
 // fragmented datagram, and the receiver reassembles by Gen/Part/Parts.
-func (b *PeerBus) sendNR(conn *net.UDPConn, transport string, group net.IP, state proto.PeerState, gen uint64) {
+func (b *PeerBus) sendNR(conn *net.UDPConn, targets []*net.UDPAddr, state proto.PeerState, gen uint64) {
 	reports := state.BSS
 	if len(reports) > proto.PeerMaxReports {
 		reports = reports[:proto.PeerMaxReports]
@@ -509,7 +613,7 @@ func (b *PeerBus) sendNR(conn *net.UDPConn, transport string, group net.IP, stat
 		msg.Gen = gen
 		msg.Part = 1
 		msg.Parts = 1
-		b.sendOne(conn, transport, group, &msg, b.nextCounter())
+		b.sendOne(conn, targets, &msg, b.nextCounter())
 		return
 	}
 
@@ -520,7 +624,7 @@ func (b *PeerBus) sendNR(conn *net.UDPConn, transport string, group net.IP, stat
 		msg.Part = i + 1
 		msg.Parts = len(chunks)
 		msg.BSS = chunk
-		b.sendOne(conn, transport, group, &msg, b.nextCounter())
+		b.sendOne(conn, targets, &msg, b.nextCounter())
 	}
 }
 
@@ -577,7 +681,7 @@ func (b *PeerBus) nrFrameTooBig(base proto.PeerState, gen uint64, bss []proto.Ne
 // sendState carries clients and radios. It is optional: if the frame cannot fit
 // even after dropping the client list, the radios are dropped too rather than
 // fragmenting. Neighbour reports are never lost because of this path.
-func (b *PeerBus) sendState(conn *net.UDPConn, transport string, group net.IP, base proto.PeerState) {
+func (b *PeerBus) sendState(conn *net.UDPConn, targets []*net.UDPAddr, base proto.PeerState) {
 	if len(base.Clients) == 0 && len(base.Radios) == 0 && len(base.NTP) == 0 {
 		return
 	}
@@ -608,12 +712,12 @@ func (b *PeerBus) sendState(conn *net.UDPConn, transport string, group net.IP, b
 		}
 		return
 	}
-	b.sendOne(conn, transport, group, &msg, b.nextCounter())
+	b.sendOne(conn, targets, &msg, b.nextCounter())
 }
 
 // sendOne seals the message with a fresh counter and writes it on the selected
 // transport.
-func (b *PeerBus) sendOne(conn *net.UDPConn, transport string, group net.IP, msg *proto.PeerState, counter uint64) {
+func (b *PeerBus) sendOne(conn *net.UDPConn, targets []*net.UDPAddr, msg *proto.PeerState, counter uint64) {
 	msg.V = proto.PeerVersion
 	msg.Counter = counter
 	msg.TS = b.now().Unix()
@@ -628,15 +732,7 @@ func (b *PeerBus) sendOne(conn *net.UDPConn, transport string, group net.IP, msg
 		}
 		return
 	}
-	if transport == "ipv6" && group != nil {
-		if _, err := conn.WriteToUDP(body, &net.UDPAddr{IP: group, Port: b.Port}); err != nil {
-			if b.Log != nil {
-				b.Log.Debug("peer multicast send failed", "err", err)
-			}
-		}
-		return
-	}
-	for _, target := range broadcastTargets(b.Port) {
+	for _, target := range targets {
 		if _, err := conn.WriteToUDP(body, target); err != nil {
 			if b.Log != nil {
 				b.Log.Debug("peer announce failed", "target", target.String(), "err", err)

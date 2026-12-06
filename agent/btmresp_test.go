@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"net"
+	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -58,6 +59,21 @@ func TestBTMListenerParsesHostapdResponse(t *testing.T) {
 	// socket in command mode and never streams events.
 	if string(buf[:n]) != "ATTACH" {
 		t.Fatalf("first write = %q, want ATTACH", buf[:n])
+	}
+	localDir := filepath.Dir(addr.Name)
+	dirInfo, err := os.Stat(localDir)
+	if err != nil {
+		t.Fatalf("stat listener directory: %v", err)
+	}
+	if got := dirInfo.Mode().Perm(); got != 0o711 {
+		t.Errorf("listener directory permissions = %04o, want 0711", got)
+	}
+	socketInfo, err := os.Stat(addr.Name)
+	if err != nil {
+		t.Fatalf("stat listener socket: %v", err)
+	}
+	if got := socketInfo.Mode().Perm(); got != 0o666 {
+		t.Errorf("listener socket permissions = %04o, want 0666", got)
 	}
 
 	if _, err := ln.WriteToUnix([]byte("OK\n"), addr); err != nil {

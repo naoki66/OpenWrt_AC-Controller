@@ -1,7 +1,7 @@
 name: OpenWrt Packages (apk to Releases)
 
-# Builds the AP-side packages (ac-agent, luci-app-ac-agent and the generated
-# zh-cn i18n package) with the official OpenWrt SDK containers, then attaches
+# Builds ac-agent, ac-controller, luci-app-ac-agent and the generated
+# zh-cn i18n package with the official OpenWrt SDK containers, then attaches
 # them to a GitHub Release. This is what README section 8 "option C" downloads.
 #
 # Triggers:
@@ -19,9 +19,8 @@ name: OpenWrt Packages (apk to Releases)
 # assembly errors in the CGO build. All of them remain supported by
 # gen-matrix.py: run manually with a custom `targets` input.
 #
-# The Go sources are pre-seeded into the SDK's dl/ cache from this run's own
-# commit (see the "Seed source tarballs" step), so the SDK never has to git
-# clone the repository from inside the container.
+# The Go packages share an archive generated from their pinned source commit.
+# CI verifies the archive before seeding it into the SDK's download cache.
 #
 # NOTE: go.mod declares a newer Go than most SDKs ship, and OpenWrt's
 # golang-package.mk forces GOTOOLCHAIN=local. The build script relaxes that
@@ -54,9 +53,9 @@ on:
         default: ''
         type: string
       build_controller:
-        description: 'Also build the experimental ac-controller package'
+        description: 'Also build the ac-controller package'
         required: true
-        default: 'false'
+        default: 'true'
         type: choice
         options:
           - 'false'
@@ -80,7 +79,7 @@ jobs:
       release_tag: ${{ steps.gen.outputs.release_tag }}
       publish: ${{ steps.gen.outputs.publish }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Generate build matrix
         id: gen
@@ -119,7 +118,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -130,26 +129,9 @@ jobs:
       - name: Pull OpenWrt SDK
         run: docker pull "ghcr.io/openwrt/sdk:${{ matrix.sdk }}"
 
-      - name: Seed source tarballs
-        # The feed Makefiles download their Go sources via git. That clone is
-        # unreliable from inside the SDK container, so create the exact
-        # <name>-<version>.tar.zst files OpenWrt expects from this run's commit.
-        # The build script drops them into the SDK's dl/ cache; download.pl
-        # then reuses them verbatim (PKG_MIRROR_HASH=skip) without touching git.
+      - name: Verify and seed the pinned source archive
         run: |
-          if ! command -v zstd >/dev/null 2>&1; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq zstd
-          fi
-          mkdir -p "$GITHUB_WORKSPACE/dl-seed"
-          agent_ver=$(sed -n 's/^PKG_VERSION:=//p' agent/openwrt/ac-agent/Makefile | head -n 1)
-          ctrl_ver=$(sed -n 's/^PKG_VERSION:=//p' agent/openwrt/ac-controller/Makefile | head -n 1)
-          git archive --format=tar --prefix="ac-agent-${agent_ver}/" HEAD \
-            | zstd -T0 -q -f -o "$GITHUB_WORKSPACE/dl-seed/ac-agent-${agent_ver}.tar.zst"
-          if [ "${{ inputs.build_controller }}" = "true" ]; then
-            git archive --format=tar --prefix="ac-controller-${ctrl_ver}/" HEAD \
-              | zstd -T0 -q -f -o "$GITHUB_WORKSPACE/dl-seed/ac-controller-${ctrl_ver}.tar.zst"
-          fi
-          ls -lh "$GITHUB_WORKSPACE/dl-seed"
+          bash .github/scripts/openwrt-source.sh "$GITHUB_WORKSPACE/dl-seed"
 
       - name: Prepare artifact directory
         # The official SDK container runs as uid 1000. Without this chown the
@@ -164,7 +146,7 @@ jobs:
         env:
           SDK_TAG: ${{ matrix.sdk }}
           REQUIRED_GO: ${{ steps.go.outputs.version }}
-          BUILD_CONTROLLER: ${{ inputs.build_controller }}
+          BUILD_CONTROLLER: ${{ github.event_name == 'push' || inputs.build_controller == 'true' }}
         run: |
           docker run --rm \
             --entrypoint /bin/bash \
@@ -185,13 +167,19 @@ jobs:
           esac
           shopt -s nullglob
           files=("$GITHUB_WORKSPACE/out/${{ matrix.sdk }}"/*."$ext")
-          if [ "${#files[@]}" -eq 0 ]; then
-            echo "::error::Expected .$ext packages from ${{ matrix.sdk }}"
-            exit 1
+          prefixes=(ac-agent luci-app-ac-agent luci-i18n-ac-agent-zh-cn)
+          if [ "${{ github.event_name == 'push' || inputs.build_controller == 'true' }}" = "true" ]; then
+            prefixes+=(ac-controller)
           fi
+          for prefix in "${prefixes[@]}"; do
+            if ! compgen -G "$GITHUB_WORKSPACE/out/${{ matrix.sdk }}/$prefix[-_][0-9]*.$ext" >/dev/null; then
+              echo "::error::Missing $prefix .$ext from ${{ matrix.sdk }}"
+              exit 1
+            fi
+          done
           ls -lh "${files[@]}"
 
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: packages-${{ matrix.sdk }}
           path: out/${{ matrix.sdk }}/*
@@ -203,18 +191,34 @@ jobs:
     if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           pattern: packages-*
           path: artifacts
 
       - name: Flatten assets and write build metadata
+        id: dist
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          SDK_TARGETS: ${{ join(fromJSON(needs.prepare.outputs.matrix).sdk, ' ') }}
         run: |
           mkdir -p dist
+          bash .github/scripts/openwrt-source.sh dist
+          source_commit=$(sed -n 's/^PKG_SOURCE_VERSION:=//p' agent/openwrt/ac-agent/Makefile)
+          # A single artifact can be extracted directly into the download root.
+          # Give it the same directory layout as a multi-target download.
+          read -r -a sdk_targets <<< "$SDK_TARGETS"
+          shopt -s nullglob
+          root_packages=(artifacts/*.ipk artifacts/*.apk)
+          if [ "${#sdk_targets[@]}" -eq 1 ] && [ "${#root_packages[@]}" -gt 0 ]; then
+            target_dir="artifacts/packages-${sdk_targets[0]}"
+            mkdir -p "$target_dir"
+            mv -- "${root_packages[@]}" "$target_dir/"
+          fi
           # Architecture-independent packages (luci-app-ac-agent_..._all.ipk)
           # are produced by every target; cp -n keeps the first one. Their
           # origin is recorded in build-info.txt below.
@@ -222,9 +226,9 @@ jobs:
             | while IFS= read -r -d '' f; do cp -n "$f" dist/ || true; done
           {
             echo "repository:   $GITHUB_REPOSITORY"
-            echo "release:      ${{ needs.prepare.outputs.release_tag }}"
-            echo "source_ref:   CI commit (pre-seeded tarball; feed follows main)"
-            echo "source_commit: $GITHUB_SHA"
+            echo "release:      $RELEASE_TAG"
+            echo "feed_commit:  $GITHUB_SHA"
+            echo "source_commit: $source_commit"
             echo "required_go:  $(sed -n 's/^go //p' go.mod | head -n 1)"
             echo "built_at:     $(date -u +%Y-%m-%dT%H:%M:%SZ)"
             echo
@@ -238,9 +242,17 @@ jobs:
             echo
             echo "package format: .apk (apk, OpenWrt 25.12 / snapshots)"
           } > dist/build-info.txt
-          (cd dist && find . -maxdepth 1 -type f \( -name '*.ipk' -o -name '*.apk' \) \
+          (cd dist && find . -maxdepth 1 -type f \( -name '*.ipk' -o -name '*.apk' -o -name '*.tar.gz' \) \
             -printf '%f\n' | sort | xargs -r sha256sum > SHA256SUMS)
           ls -lh dist
+          awk -v heading="## $RELEASE_TAG" '
+            $0 == heading { found = 1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md > dist/release-notes.md
+          if [ -s dist/release-notes.md ]; then
+            echo 'notes=dist/release-notes.md' >> "$GITHUB_OUTPUT"
+          fi
           {
             echo "### OpenWrt AP packages"
             echo
@@ -253,9 +265,11 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.prepare.outputs.release_tag }}
+          body_path: ${{ steps.dist.outputs.notes }}
           files: |
             dist/*.ipk
             dist/*.apk
+            dist/*.tar.gz
             dist/SHA256SUMS
             dist/build-info.txt
           fail_on_unmatched_files: false

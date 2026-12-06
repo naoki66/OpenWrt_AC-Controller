@@ -97,3 +97,20 @@ func listenPeerMulticast(port int, device, group string) (*net.UDPConn, error) {
 	}
 	return conn, nil
 }
+
+func listenPeerBroadcast(port int, device string) (*net.UDPConn, error) {
+	lc := net.ListenConfig{Control: func(_, _ string, raw syscall.RawConn) error {
+		var bindErr error
+		if err := raw.Control(func(fd uintptr) {
+			bindErr = unix.SetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE, device)
+		}); err != nil {
+			return err
+		}
+		return bindErr
+	}}
+	pc, err := lc.ListenPacket(context.Background(), "udp4", fmt.Sprintf(":%d", port))
+	if err != nil {
+		return nil, err
+	}
+	return pc.(*net.UDPConn), nil
+}

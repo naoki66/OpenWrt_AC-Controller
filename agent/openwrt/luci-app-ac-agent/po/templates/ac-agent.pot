@@ -92,10 +92,34 @@ msgstr ""
 msgid "nothing applied yet"
 msgstr ""
 
-msgid "rev %d applied, rev %d pending"
+msgid "local drift"
 msgstr ""
 
-msgid "rev %d"
+msgid "awaiting push"
+msgstr ""
+
+msgid "last apply failed"
+msgstr ""
+
+msgid "in sync"
+msgstr ""
+
+msgid "rev %d applied"
+msgstr ""
+
+msgid "rev %d pending"
+msgstr ""
+
+msgid "Configuration drift"
+msgstr ""
+
+msgid "changed on the AP: %s"
+msgstr ""
+
+msgid "files written by the controller no longer match the local copy"
+msgstr ""
+
+msgid "Last error"
 msgstr ""
 
 msgid "Last heartbeat"
@@ -170,6 +194,21 @@ msgstr ""
 msgid "Shared secret"
 msgstr ""
 
+msgid "Legacy authentication"
+msgstr ""
+
+msgid "Automatic adoption uses this AP's device identity and needs no shared secret. Enable only for an older controller."
+msgstr ""
+
+msgid "Only used by legacy authentication. Turn off legacy authentication to use automatic adoption."
+msgstr ""
+
+msgid "Starts the agent and enables it at boot when you save the settings."
+msgstr ""
+
+msgid "Settings saved. The agent now follows the enable switch."
+msgstr ""
+
 msgid "Reset management"
 msgstr ""
 
@@ -203,7 +242,7 @@ msgstr ""
 msgid "Peer coordination network"
 msgstr ""
 
-msgid "Logical OpenWrt network, for example lan, that carries AP-to-AP traffic. The agent resolves its l3_device and joins IPv6 link-local multicast on it; when IPv6 is unavailable it falls back to IPv4 broadcast."
+msgid "Logical OpenWrt network, for example lan, that carries AP-to-AP traffic. The agent follows its device after network reloads and uses IPv6 link-local multicast or IPv4 broadcast on that device."
 msgstr ""
 
 msgid "Local roam suggestion"

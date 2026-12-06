@@ -328,6 +328,11 @@ func TestAgentAppliesRevisionEndToEnd(t *testing.T) {
 	if d.AppliedRev != 1 {
 		t.Errorf("controller applied_rev = %d, want 1", d.AppliedRev)
 	}
+	// The digest the controller generated and the one the AP applied must agree:
+	// rev 1 alone does not prove the AP runs the bytes the controller built.
+	if d.ConfigSHA == "" || d.AppliedSHA != d.ConfigSHA {
+		t.Errorf("controller fingerprints: target=%q applied=%q, want equal and non-empty", d.ConfigSHA, d.AppliedSHA)
+	}
 	if d.SyncState != "applied" {
 		t.Errorf("controller sync_state = %q, want applied", d.SyncState)
 	}
@@ -544,7 +549,7 @@ func TestAgentRejectsTamperedPackage(t *testing.T) {
 	// Now corrupt the stored package on the controller side and bump the rev so
 	// the agent is forced to fetch it again.
 	ctx := context.Background()
-	if err := ac.store.CreatePackage(ctx, apMAC, 2, "deadbeef", []byte("not a tarball")); err != nil {
+	if err := ac.store.CreatePackage(ctx, apMAC, 2, "deadbeef", nil, []byte("not a tarball")); err != nil {
 		t.Fatalf("inject package: %v", err)
 	}
 	if err := ac.store.SetConfigRev(ctx, apMAC, 2); err != nil {

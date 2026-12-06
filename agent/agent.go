@@ -416,24 +416,25 @@ func discoveryTargets(port int) []discoveryTarget {
 			if !ok {
 				continue
 			}
-			ip4 := ipnet.IP.To4()
-			if ip4 == nil {
-				continue
+			if target := subnetBroadcast(ipnet, port); target != nil {
+				targets = append(targets, discoveryTarget{addr: target, localIP: ipnet.IP.String()})
 			}
-			mask := net.IP(ipnet.Mask).To4()
-			if mask == nil {
-				continue
-			}
-			bcast := make(net.IP, 4)
-			for i := 0; i < 4; i++ {
-				bcast[i] = ip4[i] | ^mask[i]
-			}
-			targets = append(targets, discoveryTarget{
-				addr: &net.UDPAddr{IP: bcast, Port: port}, localIP: ip4.String(),
-			})
 		}
 	}
 	return targets
+}
+
+func subnetBroadcast(network *net.IPNet, port int) *net.UDPAddr {
+	ip := network.IP.To4()
+	mask := net.IP(network.Mask).To4()
+	if ip == nil || mask == nil {
+		return nil
+	}
+	broadcast := make(net.IP, net.IPv4len)
+	for i := range broadcast {
+		broadcast[i] = ip[i] | ^mask[i]
+	}
+	return &net.UDPAddr{IP: broadcast, Port: port}
 }
 
 // Agent is the long-running AP-side process.
@@ -795,18 +796,18 @@ func (a *Agent) Run(ctx context.Context) error {
 	)
 	// Publish before the first cycle so a local UI shows "starting" instead of
 	// mistaking a missing file for a dead agent.
+	a.ensureConfigBaseline()
 	a.writeStatus()
 
-	// Peer coordination is best effort: a port already in use must not stop
-	// provisioning. The loud case is a second agent on the same host.
+	// Retry while netifd brings up the coordination network or changes its device.
 	if a.peerBus != nil {
-		if err := a.peerBus.Start(ctx); err != nil {
-			a.Log.Warn("peer coordination disabled, port unavailable", "port", a.peerBus.Port, "err", err)
-			a.peerBus = nil
-		} else {
-			a.Log.Info("peer coordination listening", "port", a.peerBus.Port, "interval", a.peerBus.Interval.String())
-			defer a.peerBus.Stop()
+		peerCtx, cancelPeer := context.WithCancel(ctx)
+		defer a.peerBus.Stop()
+		defer cancelPeer()
+		if err := a.peerBus.Start(peerCtx); err != nil {
+			a.Log.Warn("peer coordination waiting for network", "network", a.peerBus.Network, "err", err)
 		}
+		go a.peerBus.watchNetwork(peerCtx)
 	}
 
 	// Real BTM responses turn the guard's inference into a measured outcome.
@@ -1297,6 +1298,7 @@ func (a *Agent) buildHello(ctx context.Context) proto.Hello {
 	// Clients first: the radio sample attributes stations to the radio they are
 	// on, and doing that from the same snapshot keeps the two consistent.
 	clients := a.collectClients(ctx)
+	drift, driftFiles := configDrift(a.Config.configDir(), a.state.ConfigHashes)
 	hello := proto.Hello{
 		MAC:           a.Identity.MAC,
 		Model:         a.Identity.Model,
@@ -1304,8 +1306,11 @@ func (a *Agent) buildHello(ctx context.Context) proto.Hello {
 		Hostname:      a.Identity.Hostname,
 		AgentVersion:  version.Version,
 		AppliedRev:    a.state.AppliedRev,
+		AppliedSHA:    a.state.SHA256,
 		SyncState:     a.state.PendingSync,
 		SyncMessage:   a.state.PendingSyncMsg,
+		Drift:         drift,
+		DriftFiles:    driftFiles,
 		Steering:      a.steeringState(ctx),
 		Caps:          a.caps.Collect(ctx),
 		SteeringStats: a.steeringStats(),
@@ -1504,6 +1509,9 @@ func (a *Agent) applyRevision(ctx context.Context, reply proto.HelloReply) error
 		if !res.RollbackFailed {
 			a.state.PendingApply = ""
 			a.state.PendingApplyRestoreDHCP = false
+			// The files were restored; any baseline from the previous revision no
+			// longer describes them, so stop claiming to know the on-disk state.
+			a.state.ConfigHashes = nil
 		}
 		a.Log.Error("apply failed", "rev", manifest.Rev, "rollback_failed", res.RollbackFailed, "err", err)
 		a.state.LastError = err.Error()
@@ -1516,6 +1524,7 @@ func (a *Agent) applyRevision(ctx context.Context, reply proto.HelloReply) error
 	}
 
 	a.state.AppliedRev = manifest.Rev
+	a.state.ConfigHashes = res.Hashes
 	// An address move is committed only when the controller acknowledges it.
 	// Arm the watchdog before the immediate hello below: if that hello fails,
 	// the window keeps running and only a later successful hello clears it.
@@ -1532,6 +1541,7 @@ func (a *Agent) applyRevision(ctx context.Context, reply proto.HelloReply) error
 			PreviousRev:       before.AppliedRev,
 			PreviousSHA256:    before.SHA256,
 			PreviousAppliedAt: before.AppliedAt,
+			PreviousHashes:    before.ConfigHashes,
 			DeferredAux:       true,
 			Steering:          strings.TrimSpace(string(files[render.FileSteering])),
 			SteerPolicy:       strings.TrimSpace(string(files[render.FileSteerPolicy])),
@@ -1733,6 +1743,7 @@ func (a *Agent) checkPendingConfirm(ctx context.Context) error {
 	a.state.AppliedRev = pc.PreviousRev
 	a.state.SHA256 = pc.PreviousSHA256
 	a.state.AppliedAt = pc.PreviousAppliedAt
+	a.state.ConfigHashes = pc.PreviousHashes
 	a.nextApply = time.Now().Add(applyBackoff(1))
 	a.state.LastError = fmt.Sprintf("network revision %d was never confirmed; rolled back", pc.Rev)
 	a.state.PendingSync = proto.SyncRollback

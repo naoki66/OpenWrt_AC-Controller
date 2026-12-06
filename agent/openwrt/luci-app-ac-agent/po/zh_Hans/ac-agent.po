@@ -91,11 +91,35 @@ msgstr "配置版本"
 msgid "nothing applied yet"
 msgstr "尚未下发"
 
-msgid "rev %d applied, rev %d pending"
-msgstr "已生效 rev %d，待应用 rev %d"
+msgid "local drift"
+msgstr "本地漂移"
 
-msgid "rev %d"
-msgstr "rev %d"
+msgid "awaiting push"
+msgstr "待下发"
+
+msgid "last apply failed"
+msgstr "应用失败"
+
+msgid "in sync"
+msgstr "已同步"
+
+msgid "rev %d applied"
+msgstr "已应用 rev %d"
+
+msgid "rev %d pending"
+msgstr "待应用 rev %d"
+
+msgid "Configuration drift"
+msgstr "配置漂移"
+
+msgid "changed on the AP: %s"
+msgstr "AP 上被改动的文件：%s"
+
+msgid "files written by the controller no longer match the local copy"
+msgstr "控制器写入的文件与 AP 本地副本已不一致"
+
+msgid "Last error"
+msgstr "最近错误"
 
 msgid "Last heartbeat"
 msgstr "最近心跳"
@@ -169,6 +193,21 @@ msgstr "控制器的 host:port。留空则通过本地网段的 UDP 广播自动
 msgid "Shared secret"
 msgstr "共享密钥"
 
+msgid "Legacy authentication"
+msgstr "兼容旧版认证"
+
+msgid "Automatic adoption uses this AP's device identity and needs no shared secret. Enable only for an older controller."
+msgstr "自动采纳使用本 AP 的设备身份，无需共享密钥。仅连接旧版控制器时开启。"
+
+msgid "Only used by legacy authentication. Turn off legacy authentication to use automatic adoption."
+msgstr "仅用于旧版认证。关闭「兼容旧版认证」即可使用自动采纳。"
+
+msgid "Starts the agent and enables it at boot when you save the settings."
+msgstr "保存设置后启动 agent，并设为开机自启。"
+
+msgid "Settings saved. The agent now follows the enable switch."
+msgstr "设置已保存，agent 已按启用开关生效。"
+
 msgid "Reset management"
 msgstr "重置纳管"
 
@@ -202,8 +241,8 @@ msgstr "本接入点向邻居播报自身 BSS 与客户端状态的间隔，例�
 msgid "Peer coordination network"
 msgstr "AP 间协同网络"
 
-msgid "Logical OpenWrt network, for example lan, that carries AP-to-AP traffic. The agent resolves its l3_device and joins IPv6 link-local multicast on it; when IPv6 is unavailable it falls back to IPv4 broadcast."
-msgstr "承载 AP 间流量的 OpenWrt 逻辑网络名，例如 lan。agent 会解析它的 l3_device 并加入 IPv6 link-local 组播；IPv6 不可用时自动回退 IPv4 广播。"
+msgid "Logical OpenWrt network, for example lan, that carries AP-to-AP traffic. The agent follows its device after network reloads and uses IPv6 link-local multicast or IPv4 broadcast on that device."
+msgstr "承载 AP 间流量的 OpenWrt 逻辑网络名，例如 lan。网络重载后，Agent 会跟随该逻辑网络绑定的设备，在该设备上使用 IPv6 链路本地组播或 IPv4 广播。"
 
 msgid "Local roam suggestion"
 msgstr "本地漫游建议"

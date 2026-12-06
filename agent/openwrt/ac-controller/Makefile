@@ -14,14 +14,7 @@
 # package is just the binary, a procd init script and one UCI file. It does not
 # depend on LuCI: the UI is served on TCP 8090 by the controller itself.
 #
-# The controller is compiled from this repository's git source, not from a
-# prebuilt binary. PKG_SOURCE_VERSION follows the default branch instead of
-# pinning a commit, so a fresh feed build picks up the latest controller code
-# without any Makefile edit. Override it locally with a full SHA to reproduce
-# an older build. As with ac-agent, the dl/ tarball is named after PKG_VERSION
-# and is cached: bump the version for a release or delete
-# dl/ac-controller-*.tar.zst to force a fresh clone. PKG_MIRROR_HASH must stay
-# "skip" because the branch tip moves.
+# The release archive is shared with ac-agent and verified before unpacking.
 #
 # The package needs the packages feed for golang-package.mk, and the buildroot's
 # Go must satisfy the go directive in go.mod.
@@ -29,30 +22,26 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=ac-controller
-PKG_VERSION:=0.2.0
+PKG_VERSION:=0.2.2
 PKG_RELEASE:=1
 PKG_LICENSE:=MIT
 PKG_LICENSE_FILES:=LICENSE
 PKG_MAINTAINER:=naoki66 <naoki66@163.com>
 
-PKG_SOURCE_PROTO:=git
-PKG_SOURCE_URL:=https://github.com/naoki66/OpenWrt_AC-Controller.git
-# Follow the default branch; see the note at the top of this file.
-PKG_SOURCE_VERSION:=main
-PKG_MIRROR_HASH:=skip
+PKG_SOURCE_VERSION:=63eb2e5f77421833e3d5ce423d4e9d1e78fe9a5e
+PKG_SOURCE:=openwrt-ac-controller-$(PKG_SOURCE_VERSION).tar.gz
+PKG_SOURCE_URL:=https://github.com/naoki66/OpenWrt_AC-Controller/releases/download/v0.7.9
+PKG_HASH:=cfe31c52bca8dde8fd319abf3f62bd39e0ca09e291be362c37e6b23d67f9e3d6
+UNPACK_CMD=gzip -dc $(DL_DIR)/$(PKG_SOURCE) | $(TAR) -xf - --strip-components=1 -C $(1)
 
 PKG_BUILD_DEPENDS:=golang/host
 PKG_BUILD_PARALLEL:=1
 
 GO_PKG:=github.com/naoki66/ac-controller
-# Import path, not a relative one: go runs from the .go_work GOPATH root and
-# resolves the module through the go.mod in PKG_BUILD_DIR. The controller main
-# package lives at controller/cmd/ac on the main branch.
 GO_PKG_BUILD_PKG:=github.com/naoki66/ac-controller/controller/cmd/ac
-# No Commit injection for the same reason as ac-agent: releases record the
-# exact source commit in build-info.txt instead.
 GO_PKG_LDFLAGS_X:= \
-	github.com/naoki66/ac-controller/shared/version.Version=$(PKG_VERSION)
+	github.com/naoki66/ac-controller/shared/version.Version=$(PKG_VERSION) \
+	github.com/naoki66/ac-controller/shared/version.Commit=$(PKG_SOURCE_VERSION)
 
 include $(INCLUDE_DIR)/package.mk
 include $(TOPDIR)/feeds/packages/lang/golang/golang-package.mk

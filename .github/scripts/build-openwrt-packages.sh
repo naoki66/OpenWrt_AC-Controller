@@ -34,18 +34,13 @@ pwd
 echo "::endgroup::"
 
 echo "::group::Pre-seed Go source tarballs"
-# The feed Makefiles declare a git source, but cloning this repository from
-# inside the SDK container failed with "Repository not found / Authentication
-# failed". Seed the dl/ cache with a tarball of the exact CI commit instead:
-# download.pl reuses <name>-<version>.tar.zst verbatim when PKG_MIRROR_HASH is
-# "skip", so make never attempts a download. This is both faster and exactly
-# reproducible against $GITHUB_SHA.
-if [ -d /dl ] && compgen -G '/dl/*.tar.zst' > /dev/null; then
+# The Go package Makefiles verify the shared release archive with PKG_HASH.
+if [ -d /dl ] && compgen -G '/dl/openwrt-ac-controller-*.tar.gz' > /dev/null; then
     mkdir -p dl
-    cp -f /dl/*.tar.zst dl/
-    ls -lh dl/*.tar.zst
+    cp -f /dl/openwrt-ac-controller-*.tar.gz dl/
+    ls -lh dl/openwrt-ac-controller-*.tar.gz
 else
-    echo "::warning::No /dl seed mount; falling back to the feed's git download"
+    echo "::notice::No source archive seed; the SDK will download the release asset"
 fi
 echo "::endgroup::"
 

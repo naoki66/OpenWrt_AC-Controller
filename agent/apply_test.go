@@ -238,6 +238,73 @@ func TestApplyWritesMergedConfigAndVerifiesHealth(t *testing.T) {
 	}
 }
 
+func TestApplyRejectsMismatchedRadioLayoutBeforeWrite(t *testing.T) {
+	f := newApplyFixture(t)
+	original := f.read(t, "wireless")
+	files := packageFiles()
+	files["wireless"] = []byte(strings.Replace(string(files["wireless"]), "option band '2g'", "option band '5g'", 1))
+
+	_, err := f.applier.Apply(context.Background(), bundle.Manifest{Rev: 2}, files)
+	if err == nil || !strings.Contains(err.Error(), "radio layout is incompatible") {
+		t.Fatalf("apply error = %v, want incompatible radio layout", err)
+	}
+	if got := f.read(t, "wireless"); got != original {
+		t.Fatalf("wireless config changed after rejected apply:\n%s", got)
+	}
+	if calls := f.runner.Calls(); len(calls) != 0 {
+		t.Errorf("commands ran before rejecting incompatible layout: %v", calls)
+	}
+}
+
+// Turning vlan_filtering on for an existing bridge is the one transition
+// netifd's reload path cannot complete: br-lan.N stays NO_DEVICE, and the
+// following wifi reload attaches BSSes to devices that do not exist. The apply
+// must use a full restart instead. Reproduced on a flat-bridge XR1710G.
+func TestApplyRestartsNetworkWhenVLANFilteringToggles(t *testing.T) {
+	f := newApplyFixture(t, statusWith(true, "ac_ssid_corp_2g"))
+	flat := `config device 'ac_bridge'
+	option name 'br-lan'
+	option type 'bridge'
+	option vlan_filtering '0'
+	list ports 'wan'
+
+config interface 'lan'
+	option device 'br-lan'
+	option proto 'static'
+	option ipaddr '10.0.10.250'
+`
+	if err := os.WriteFile(filepath.Join(f.applier.ConfigDir, "network"), []byte(flat), 0o644); err != nil {
+		t.Fatalf("seed flat network: %v", err)
+	}
+
+	files := packageFiles()
+	files["network"] = []byte(`config device 'ac_bridge'
+	option name 'br-lan'
+	option type 'bridge'
+	option vlan_filtering '1'
+	list ports 'wan'
+
+config bridge-vlan 'ac_bvlan2'
+	option device 'br-lan'
+	option vlan '2'
+	list ports 'wan:t'
+
+config interface 'lan'
+	option device 'br-lan.2'
+	option proto 'static'
+	option ipaddr '10.0.20.250'
+`)
+	if _, err := f.applier.Apply(context.Background(), bundle.Manifest{Rev: 2}, files); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if n := f.runner.countCalls("/etc/init.d/network restart"); n != 1 {
+		t.Errorf("network restart called %d times, want 1 (%v)", n, f.runner.Calls())
+	}
+	if n := f.runner.countCalls("ubus call network reload"); n != 0 {
+		t.Errorf("network reload called %d times, want 0 (%v)", n, f.runner.Calls())
+	}
+}
+
 func TestOpenWrtApplyRequiresEnabledHostapd(t *testing.T) {
 	const section = "ac_ssid_corp_2g"
 	const wireless = `{"radio0":{"up":true,"interfaces":[{"section":"ac_ssid_corp_2g","ifname":"phy0-ap0"}]}}`

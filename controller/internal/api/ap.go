@@ -16,10 +16,11 @@ import (
 	"github.com/naoki66/ac-controller/shared/secret"
 )
 
-// maxTelemetryJSON bounds the optional JSON blobs a hello may attach
-// (wifi_caps, steering stats). They are a handful of fields; anything larger is
-// a broken or hostile build, not a report worth storing.
-const maxTelemetryJSON = 512
+const (
+	maxSteeringStatsJSON = 512
+	// Wi-Fi capabilities include one FT record per active BSS.
+	maxWifiCapsJSON = 16 * 1024
+)
 
 // handleHello is the single endpoint the AP agent talks to. It combines three
 // jobs that would otherwise need three round trips:
@@ -83,7 +84,8 @@ func (s *Server) handleHello(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(hello.Clients) > 4096 || len(hello.Neighbors) > 128 ||
-		len(hello.Radios) > 32 || len(hello.Ports) > 128 || len(hello.Actions) > 128 {
+		len(hello.Radios) > 32 || len(hello.Ports) > 128 || len(hello.Actions) > 128 ||
+		len(hello.DriftFiles) > 8 {
 		writeError(w, http.StatusBadRequest, errors.New("hello contains too many records"))
 		return
 	}
@@ -264,7 +266,7 @@ func (s *Server) handleHello(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := s.Store.RecordHello(ctx, mac, hello.AppliedRev, hello.Uptime, hello.Steering, hello.SyncState, hello.SyncMessage); err != nil {
+	if err := s.Store.RecordHello(ctx, mac, hello.AppliedRev, hello.AppliedSHA, hello.Uptime, hello.Steering, hello.SyncState, hello.SyncMessage, hello.Drift, strings.Join(hello.DriftFiles, ",")); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -276,7 +278,7 @@ func (s *Server) handleHello(w http.ResponseWriter, r *http.Request) {
 	if hello.Caps != nil {
 		if body, err := json.Marshal(hello.Caps); err != nil {
 			s.Log.Warn("wifi caps not encoded", "mac", mac, "err", err)
-		} else if len(body) > maxTelemetryJSON {
+		} else if len(body) > maxWifiCapsJSON {
 			s.Log.Warn("wifi caps report too large", "mac", mac, "bytes", len(body))
 		} else if err := s.Store.RecordWifiCaps(ctx, mac, string(body)); err != nil {
 			s.Log.Warn("wifi caps not recorded", "mac", mac, "err", err)
@@ -285,7 +287,7 @@ func (s *Server) handleHello(w http.ResponseWriter, r *http.Request) {
 	if hello.SteeringStats != nil {
 		if body, err := json.Marshal(hello.SteeringStats); err != nil {
 			s.Log.Warn("steering stats not encoded", "mac", mac, "err", err)
-		} else if len(body) > maxTelemetryJSON {
+		} else if len(body) > maxSteeringStatsJSON {
 			s.Log.Warn("steering stats report too large", "mac", mac, "bytes", len(body))
 		} else if err := s.Store.RecordSteeringStats(ctx, mac, string(body)); err != nil {
 			s.Log.Warn("steering stats not recorded", "mac", mac, "err", err)
@@ -517,6 +519,15 @@ func clientIP(r *http.Request) string {
 // handleClients lists associated stations across all APs. Signal strength and
 // rates come from the AP; the controller never sees these clients itself.
 func (s *Server) handleClients(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("summary") == "1" {
+		online, err := s.Store.CountClients(r.Context())
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]int{"online": online})
+		return
+	}
 	pq, err := parsePageQuery(r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)

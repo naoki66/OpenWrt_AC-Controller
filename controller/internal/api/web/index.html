@@ -74,6 +74,8 @@ try{var __act=localStorage.getItem('ac_ui_theme');if(__act==='light'||__act==='d
   .badge.failed { color: #f2a0a0; border-color: #5a1f1f; background: #2a1010; }
   /* Silence is not an error: an AP that is simply unplugged is grey, not red. */
   .badge.offline { color: #8d99a6; border-color: #2f3742; background: #1a1f26; }
+  /* 已生成、等 AP 下次心跳应用：是进行中，不是故障，用信息色而非警告色 */
+  .badge.sync { color: #9dc1ff; border-color: #1e4a86; background: #10203a; }
   .rev { color: var(--muted); font-size: 12px; margin-left: 6px; }
   .empty { padding: 32px; text-align: center; color: var(--muted); }
   .hint { color: var(--muted); font-size: 12.5px; margin-top: 14px; line-height: 1.8; }
@@ -147,6 +149,12 @@ try{var __act=localStorage.getItem('ac_ui_theme');if(__act==='light'||__act==='d
   }
   .dev-ops button span { font-weight: 400; font-size: 12px; color: var(--muted); }
   .dev-ops button.danger { border-color: rgba(239, 68, 68, .5); color: #f2a0a0; }
+  /* 下发历史：弹窗宽度有限，表格允许横向滚动而不是把指纹挤成两行 */
+  .rev-list { max-height: 52vh; overflow: auto; margin-top: 12px; }
+  .rev-list table { background: transparent; }
+  .rev-list th, .rev-list td { padding: 6px 10px; font-size: 12px; white-space: nowrap; }
+  .rev-list td.files { white-space: normal; color: var(--muted); }
+  .rev-list .empty { padding: 18px; }
   .sig-bar {
     display: inline-block; width: 34px; height: 4px; border-radius: 2px;
     background: #2b323b; margin-right: 8px; vertical-align: middle; overflow: hidden;
@@ -167,6 +175,10 @@ try{var __act=localStorage.getItem('ac_ui_theme');if(__act==='light'||__act==='d
     overflow: auto;
     margin: 0;
   }
+  #ft-details {
+    margin: auto; padding: 20px; color: var(--text); background: var(--panel);
+  }
+  #ft-details form { margin-top: 12px; text-align: right; }
   /* 详情里的只读接入信息：当前/上次 AP、接入时间与漫游次数 */
   .client-facts {
     display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
@@ -744,16 +756,18 @@ try{var __act=localStorage.getItem('ac_ui_theme');if(__act==='light'||__act==='d
   .ui-empty p { margin: 0; font-size: 12.5px; color: var(--muted); max-width: 420px; line-height: 1.7; }
   /* 危险操作二次确认 */
   .ui-confirm-mask { position: fixed; inset: 0; z-index: 95; display: flex; align-items: center; justify-content: center; padding: 20px; background: rgba(6, 10, 16, .74); backdrop-filter: blur(3px); }
-  .ui-confirm { width: min(420px, 100%); background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-lg); box-shadow: var(--shadow-lg); overflow: hidden; }
+  .ui-confirm { width: min(480px, 100%); max-height: calc(100dvh - 40px); display: flex; flex-direction: column; min-width: 0; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-lg); box-shadow: var(--shadow-lg); overflow: hidden; }
   .ui-confirm-head { display: flex; align-items: center; gap: 10px; padding: 15px 18px; border-bottom: 1px solid var(--line-soft); }
   .ui-confirm-ic { width: 24px; height: 24px; border-radius: 7px; display: grid; place-items: center; flex: none; font-weight: 700; font-size: 13px; color: var(--danger); background: rgba(255, 122, 122, .12); border: 1px solid rgba(255, 122, 122, .3); }
   .ui-confirm-head b { font-size: 14.5px; }
   .ui-confirm-x { margin-left: auto; width: 26px; height: 26px; padding: 0; background: transparent; border: 0; color: var(--muted); font-size: 18px; }
   .ui-confirm-x:hover { background: var(--panel-2); color: var(--text); }
-  .ui-confirm-body { padding: 18px; }
+  .ui-confirm-body { padding: 18px; overflow-y: auto; min-height: 0; overflow-wrap: anywhere; }
   .ui-confirm-body p { margin: 0; font-size: 13.5px; line-height: 1.7; color: var(--text); }
   .ui-confirm-note { margin-top: 10px !important; font-size: 12.5px !important; color: var(--muted) !important; }
-  .ui-confirm-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 13px 18px; border-top: 1px solid var(--line-soft); background: var(--bg); }
+  .ui-confirm-foot { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; padding: 13px 18px; flex-shrink: 0; border-top: 1px solid var(--line-soft); background: var(--bg); }
+  .ui-confirm-content:not(:empty) { margin-top: 16px; }
+  .ui-confirm-error { margin-top: 10px !important; color: var(--danger) !important; }
   @media (max-width: 767px) {
     .ui-topbar { gap: 8px; }
     .ui-top-right { width: 100%; margin-left: 0; }
@@ -1100,6 +1114,18 @@ try{var __act=localStorage.getItem('ac_ui_theme');if(__act==='light'||__act==='d
       <div id="dev-actions-mask" class="modal-mask hidden">
         <div class="wl-editor modal-card" id="dev-actions"></div>
       </div>
+
+      <dialog id="ft-details" class="modal-card" aria-labelledby="ft-details-title">
+        <h2 id="ft-details-title">802.11r（FT）状态</h2>
+        <div id="ft-details-device" class="sub"></div>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th>SSID</th><th>频段</th><th>接口</th><th>11r 状态</th><th>移动域</th></tr></thead>
+            <tbody id="ft-details-rows"></tbody>
+          </table>
+        </div>
+        <form method="dialog"><button>关闭</button></form>
+      </dialog>
 
       <!-- 修改管理 IP 弹窗：按模板接口逐个填写，留空＝自动错开 -->
       <div id="ip-edit-mask" class="modal-mask hidden">
@@ -1898,6 +1924,7 @@ const FW_STATE_LABELS = {
 // 登录态保存在 HttpOnly Cookie 中，脚本读不到也不需要读：同源 fetch 会自动
 // 带上。启动时先问 /auth/session，未登录就盖上一层登录框。
 let loggedIn = false;
+let healthLoaded = false;
 let currentUser = '';
 let authDefaultPassword = false;
 
@@ -1934,6 +1961,7 @@ function applySession(s) {
   // 免得登录成功却仍被登录框挡住。
   if (!s || !(s.authenticated || s.username)) { showLogin(); return false; }
   loggedIn = true;
+  healthLoaded = false;
   currentUser = s.username || '';
   authDefaultPassword = !!s.default_password;
   $('side-user').textContent = currentUser || '–';
@@ -2089,7 +2117,8 @@ function uiConfirm(text, opts) {
         + '<div class="ui-confirm-head"><span class="ui-confirm-ic">!</span><b class="ui-confirm-title">确认操作</b>'
         + '<button type="button" class="ui-confirm-x" aria-label="关闭">×</button></div>'
         + '<div class="ui-confirm-body"><p class="ui-confirm-text"></p>'
-        + '<p class="ui-confirm-note"></p></div>'
+        + '<div class="ui-confirm-content"></div><p class="ui-confirm-note"></p>'
+        + '<p class="ui-confirm-error" role="alert" hidden></p></div>'
         + '<div class="ui-confirm-foot"><button type="button" class="ui-btn ui-confirm-cancel">取消</button>'
         + '<button type="button" class="ui-btn ui-btn-danger ui-confirm-ok">确认执行</button></div></div>';
       document.body.appendChild(uiConfirmEl);
@@ -2099,6 +2128,11 @@ function uiConfirm(text, opts) {
     const noteEl = uiConfirmEl.querySelector('.ui-confirm-note');
     const okBtn = uiConfirmEl.querySelector('.ui-confirm-ok');
     const cancelBtn = uiConfirmEl.querySelector('.ui-confirm-cancel');
+    const contentEl = uiConfirmEl.querySelector('.ui-confirm-content');
+    const errorEl = uiConfirmEl.querySelector('.ui-confirm-error');
+    contentEl.replaceChildren(...(opts.content ? [opts.content] : []));
+    errorEl.hidden = true;
+    errorEl.textContent = '';
     title.textContent = opts.title || '确认操作';
     textEl.textContent = text;
     textEl.style.whiteSpace = 'pre-line';
@@ -2112,7 +2146,9 @@ function uiConfirm(text, opts) {
     uiConfirmEl.querySelectorAll('button').forEach((b) => { b.disabled = false; });
     uiConfirmEl.hidden = false;
     // done 收尾并兑现 Promise：cleanup 先解绑全部监听，避免二次触发。
-    const done = (v) => { cleanup(); resolve(v); };
+    let submitting = false;
+    const previousFocus = document.activeElement;
+    const done = (v) => { if (submitting) return; cleanup(); resolve(v); };
     const onKey = (e) => { if (e.key === 'Escape') done(false); };
     const onMask = (e) => { if (e.target === uiConfirmEl) done(false); };
     function cleanup() {
@@ -2123,8 +2159,24 @@ function uiConfirm(text, opts) {
       document.removeEventListener('keydown', onKey);
       const x = uiConfirmEl.querySelector('.ui-confirm-x');
       if (x) x.removeEventListener('click', onCancel);
+      if (previousFocus && previousFocus.isConnected) previousFocus.focus();
     }
-    function onOk() { done(true); }
+    async function onOk() {
+      if (submitting) return;
+      if (!opts.onConfirm) { done(true); return; }
+      submitting = true;
+      uiConfirmEl.querySelectorAll('button, input').forEach(b => { b.disabled = true; });
+      try {
+        const result = await opts.onConfirm();
+        submitting = false;
+        done(result === undefined ? true : result);
+      } catch (err) {
+        submitting = false;
+        errorEl.textContent = err.message || '保存失败，请重试';
+        errorEl.hidden = false;
+        uiConfirmEl.querySelectorAll('button, input').forEach(b => { b.disabled = false; });
+      }
+    }
     function onCancel() { done(false); }
     okBtn.addEventListener('click', onOk);
     cancelBtn.addEventListener('click', onCancel);
@@ -2142,39 +2194,69 @@ function uiConfirm(text, opts) {
 //      占用方。默认方案是自动错开，冲突只在手填地址时出现；出现时仍然允许
 //      强制下发（返回 force），由操作员承担同网段地址争用的后果。
 async function confirmPush(mac, templateId) {
+  const base = '/api/v1/devices/' + encodeURIComponent(mac);
   const q = templateId ? '?template_id=' + encodeURIComponent(templateId) : '';
-  const pf = await api('GET', '/api/v1/devices/' + encodeURIComponent(mac) + '/preflight' + q);
-  const conflicts = (pf && pf.conflicts) || [];
-  const move = !!(pf && pf.will_move);
-  if (!conflicts.length && !move) return { ok: true, force: false };
+  let edited = false;
+  while (true) {
+    const pf = await api('GET', base + '/preflight' + q);
+    const conflicts = (pf && pf.conflicts) || [];
+    const move = !!(pf && pf.will_move);
+    if (!conflicts.length && !move && !edited) return { ok: true, force: false };
 
-  const blocks = [];
-  if (move) {
-    const from = pf.current_ip || '未知';
-    const to = pf.new_mgmt || (pf.target_addrs && pf.target_addrs[0]) || '未知';
-    blocks.push('本次下发会更换 AP 的管理地址。\n\n'
-      + '当前管理地址：' + from + '\n'
-      + '下发后地址：' + to + '\n\n'
-      + '下发瞬间 SSH/管理连接会中断，AP 将改用新地址上线。');
-  }
-  if (conflicts.length) {
-    blocks.push('以下地址已被其他设备占用，强制下发会造成同网段 IP 冲突：\n\n'
-      + conflicts.map(c => {
-        const owner = deviceCache.find(x => x.mac === c.device);
-        const who = owner && owner.hostname ? owner.hostname + '（' + c.device + '）' : c.device;
-        return '· ' + c.ip + ' —— 接口 ' + (c.interface || '?') + '，已被 ' + who + ' 使用';
-      }).join('\n'));
-  }
+    const blocks = [];
+    if (move) {
+      const from = pf.current_ip || '未知';
+      const to = pf.new_mgmt || (pf.target_addrs && pf.target_addrs[0]) || '未知';
+      blocks.push('本次下发会更换 AP 的管理地址。\n\n'
+        + '当前管理地址：' + from + '\n'
+        + '下发后地址：' + to + '\n\n'
+        + '下发瞬间 SSH/管理连接会中断，AP 将改用新地址上线。');
+    }
+    if (conflicts.length) {
+      blocks.push('以下地址已被其他设备占用，强制下发会造成同网段 IP 冲突：\n\n'
+        + conflicts.map(c => {
+          const owner = deviceCache.find(x => x.mac === c.device);
+          const who = owner && owner.hostname ? owner.hostname + '（' + c.device + '）' : c.device;
+          return '· ' + c.ip + ' —— 接口 ' + (c.interface || '?') + '，已被 ' + who + ' 使用';
+        }).join('\n'));
+    }
 
-  const ok = await uiConfirm(blocks.join('\n\n'), {
-    title: conflicts.length ? '管理地址冲突' : '管理地址将变更',
-    danger: conflicts.length > 0,
-    okText: conflicts.length ? '仍然强制下发' : '继续下发',
-    note: conflicts.length
-      ? '强制下发后两台设备会争用同一地址。若不想冲突，先在「端口 / 设备覆盖」里给本机填一个专属地址，再重新下发。'
-      : undefined
-  });
-  return { ok: ok, force: ok && conflicts.length > 0 };
+    if (!move && edited) {
+      blocks.unshift('地址已重新检查。\n\n当前管理地址：' + (pf.current_ip || '未知')
+        + '\n下发后地址：' + (pf.new_mgmt || pf.current_ip || '保持不变'));
+    }
+    const editor = document.createElement('div');
+    const dev = await api('GET', base);
+    const editDev = Object.assign({}, dev, { template_id: templateId || dev.template_id });
+    renderIPRows(editor, editDev, pf.management_interfaces);
+    const inputs = Array.from(editor.querySelectorAll('input[data-iface]'));
+    const original = inputs.map(i => i.value);
+    const changed = () => inputs.some((i, idx) => i.value !== original[idx]);
+    const okText = conflicts.length ? '仍然强制下发' : '继续下发';
+    editor.addEventListener('input', () => {
+      uiConfirmEl.querySelector('.ui-confirm-ok').textContent = changed() ? '保存地址并重新检查' : okText;
+    });
+
+    const ok = await uiConfirm(blocks.join('\n\n'), {
+      title: conflicts.length ? '管理地址冲突' : (move ? '管理地址将变更' : '确认下发配置'),
+      danger: conflicts.length > 0,
+      okText,
+      content: inputs.length ? editor : null,
+      note: (inputs.length ? '可直接修改上方接口地址，须带掩码（如 10.10.10.145/24）；留空恢复自动分配。修改后先保存并重新检查，再确认下发。保存后取消下发，地址覆盖仍会保留。' : '')
+        + (conflicts.length ? ' 强制下发后两台设备会争用同一地址。' : ''),
+      onConfirm: async () => {
+        if (!changed()) return true;
+        const ov = dev.network_params ? JSON.parse(dev.network_params) : {};
+        mergeIPInputs(ov, editor, original);
+        const updated = await api('PUT', base + '/network', ov);
+        const idx = deviceCache.findIndex(x => x.mac === mac);
+        if (idx >= 0) deviceCache[idx] = updated;
+        return 'recheck';
+      }
+    });
+    if (ok === 'recheck') { edited = true; continue; }
+    return { ok: ok, force: ok && conflicts.length > 0 };
+  }
 }
 
 async function act(action, mac, btn) {
@@ -2207,7 +2289,7 @@ async function act(action, mac, btn) {
       say(mac + ' 已重新下发，rev ' + res.rev
         + (decision.force ? '（强制：地址与其他设备重复）' : ''), 'ok');
     } else if (action === 'release') {
-      if (!(await uiConfirm('「解绑」会让设备回到待采纳状态，rev 与端口参数保留，需重新采纳才会继续接收配置。', { title: '解绑设备', okText: '确认解绑' }))) { say('已取消解绑'); return; }
+      if (!(await uiConfirm('「解绑」会让设备回到待采纳状态，并允许重刷后的 AP 重新登记身份。rev、设备参数与历史保留。请等 AP 重新登记后再采纳。', { title: '解绑设备', okText: '确认解绑' }))) { say('已取消解绑'); return; }
       await api('POST', base + '/release');
       say(mac + ' 已解绑，回到待采纳', 'ok');
     } else if (action === 'delete_device') {
@@ -2251,11 +2333,12 @@ rows.addEventListener('click', (ev) => {
 const DEV_ACTIONS = [
   ['edit_ip',       '修改管理 IP', '按模板接口手动指定每接口管理地址，留空＝自动错开；可保存后立即下发', false],
   ['repush',        '重新下发',  '用当前模板重新生成配置包（rev+1），AP 下个心跳周期拉取；若会更换管理地址将先确认', false],
+  ['revisions',     '下发历史',  '查看最近几次配置包：rev、指纹、包含的文件与 AP 的应用结果', false],
   ['download',      '下载配置包', '下载当前 rev 的签名配置包 JSON，用于离线调试', false],
   ['wifi_reload',   '重启无线',  '只重启 hostapd，客户端短暂断连后自动重连', false],
   ['reboot',        '重启 AP',  '整机重启，约 1 分钟内离线，期间无线全部中断', false],
   ['factory_reset', '恢复出厂',  '还原到被接管前的配置并解除采纳，当前 rev 失效，不可恢复', true],
-  ['release',       '解绑',     '解除采纳回到待采纳状态，rev 与端口参数保留', true],
+  ['release',       '解绑',     '回到待采纳并允许重新登记身份，rev、设备参数与历史保留', true],
   ['delete_device', '删除设备',  '删除该 MAC 的全部记录（含纳管绑定、客户端与遥测历史）。AP 整机重刷后报 409 无法重新纳管时用它恢复；AP 会在下个周期以新身份重新登记待采纳', true],
 ];
 const devActionsMask = $('dev-actions-mask');
@@ -2295,12 +2378,97 @@ function openDevActions(mac) {
   devActionsMask.classList.remove('hidden');
 }
 
+// 最近的下发历史：数据来自 packages 表，结果由后端按当前 applied_rev /
+// sync_state 推导，所以同一行在 AP 上报前后会给出不同结论。文件列表来自
+// 生成时记录的 manifest，能直接看出这次下发是否碰过 network。
+const REV_RESULTS = {
+  applied:    ['已应用', 'adopted'],
+  pending:    ['待应用', 'sync'],
+  failed:     ['应用失败', 'failed'],
+  rollback:   ['已回滚', 'pending'],
+  drift:      ['已应用 · 漂移', 'pending'],
+  superseded: ['已覆盖', 'offline']
+};
+
+async function openRevisions(mac) {
+  const dev = deviceCache.find(x => x.mac === mac);
+  devActionsCard.innerHTML = '';
+  const h = document.createElement('h2');
+  h.textContent = '下发历史';
+  const sub = document.createElement('div');
+  sub.className = 'sub';
+  sub.textContent = ((dev && dev.hostname) || '未知设备') + ' · ' + mac;
+  const box = document.createElement('div');
+  box.className = 'rev-list';
+  box.textContent = '加载中…';
+  const closeRow = document.createElement('div');
+  closeRow.style.textAlign = 'right';
+  closeRow.style.marginTop = '10px';
+  const closeBtn = document.createElement('button');
+  closeBtn.id = 'dev-actions-close';
+  closeBtn.textContent = '关闭';
+  closeRow.appendChild(closeBtn);
+  devActionsCard.append(h, sub, box, closeRow);
+  devActionsMask.classList.remove('hidden');
+
+  try {
+    const res = await api('GET', '/api/v1/devices/' + encodeURIComponent(mac) + '/packages?limit=20');
+    const list = (res && res.packages) || [];
+    box.textContent = '';
+    if (!list.length) {
+      box.innerHTML = '<div class="empty">还没有为这台 AP 生成过配置包</div>';
+      return;
+    }
+    const table = document.createElement('table');
+    const head = document.createElement('tr');
+    for (const title of ['rev', '指纹', '包含文件', '生成时间', '结果']) {
+      const th = document.createElement('th');
+      th.textContent = title;
+      head.appendChild(th);
+    }
+    table.appendChild(head);
+    for (const p of list) {
+      const tr = document.createElement('tr');
+      const rev = document.createElement('td');
+      rev.className = 'mono';
+      rev.textContent = p.rev;
+      tr.appendChild(rev);
+      const fp = document.createElement('td');
+      fp.className = 'mono';
+      fp.textContent = (p.sha256 || '').slice(0, 8) || '—';
+      fp.title = p.sha256 || '';
+      tr.appendChild(fp);
+      const files = document.createElement('td');
+      files.className = 'files';
+      files.textContent = (p.files && p.files.length) ? p.files.join('、') : '—';
+      tr.appendChild(files);
+      const at = document.createElement('td');
+      at.textContent = when(p.created_at);
+      at.title = ago(p.created_at);
+      tr.appendChild(at);
+      const verdict = REV_RESULTS[p.result] || [p.result || '—', 'offline'];
+      const resTd = document.createElement('td');
+      const bd = document.createElement('span');
+      bd.className = 'badge ' + verdict[1];
+      bd.textContent = verdict[0];
+      if (p.message) bd.title = p.message;
+      resTd.appendChild(bd);
+      tr.appendChild(resTd);
+      table.appendChild(tr);
+    }
+    box.appendChild(table);
+  } catch (e) {
+    box.textContent = '读取失败：' + e.message;
+  }
+}
+
 devActionsCard.addEventListener('click', (ev) => {
   const b = ev.target.closest('button');
   if (!b) return;
   if (b.id === 'dev-actions-close') { closeDevActions(); return; }
   // edit_ip 不走 act()：它打开的是编辑弹窗而不是立即执行的动作。
   if (b.dataset.action === 'edit_ip') { closeDevActions(); openIPEdit(b.dataset.mac); return; }
+  if (b.dataset.action === 'revisions') { openRevisions(b.dataset.mac); return; }
   closeDevActions();
   act(b.dataset.action, b.dataset.mac, b);
 });
@@ -3104,10 +3272,22 @@ function wifiCaps(dev) {
   }
 }
 
-// 漫游能力徽章：只放真正的「是/否」能力。BSS 数量是心跳上报的拓扑事实，
-// 不在这里挤占能力位，改挂在「最后心跳」列。
-function capsBadges(dev) {
-  const caps = wifiCaps(dev);
+function showFTDetails(dev, ftBSS) {
+  $('ft-details-device').textContent = [dev.hostname, dev.mac].filter(Boolean).join(' · ');
+  const body = $('ft-details-rows');
+  body.replaceChildren();
+  for (const bss of ftBSS) {
+    const row = body.insertRow();
+    cell(row, bss.ssid);
+    cell(row, bss.band ? bandLabel(bss.band) : '');
+    cell(row, bss.ifname);
+    cell(row, bss.enabled === true ? '已启用' : bss.enabled === false ? '未启用' : '待确认');
+    cell(row, bss.md);
+  }
+  $('ft-details').showModal();
+}
+
+function capsBadges(dev, caps) {
   if (!caps) {
     const none = document.createElement('span');
     none.className = 'badge offline';
@@ -3125,10 +3305,24 @@ function capsBadges(dev) {
   };
   tag('11k', !!caps.k, caps.k ? 'hostapd 提供 rrm_nr_get_own/rrm_nr_set' : 'hostapd 未提供完整的 11k 邻居报告方法');
   tag('11v', !!caps.v, caps.v ? 'hostapd 提供 bss_transition_request' : 'hostapd 未提供 bss_transition_request');
-  tag('11r', !!caps.r, caps.r
-    ? 'hostapd 已启用 802.11r（FT）快速漫游' + (caps.md ? '，移动域 ' + caps.md : '')
-    : 'hostapd 未报告 802.11r（FT）：未启用，或运行配置不可读。' +
-      'FT 没有 ubus 方法可探测，此标志来自运行中的 hostapd 配置文件');
+  if (Array.isArray(caps.ft_bss) && caps.ft_bss.length) {
+    const ftBSS = caps.ft_bss;
+    const enabled = ftBSS.filter(bss => bss.enabled === true).length;
+    const unknown = ftBSS.filter(bss => bss.enabled == null).length;
+    const summary = enabled || !unknown ? `11r ${enabled}/${ftBSS.length}` : '11r 待确认';
+    const badge = document.createElement('button');
+    badge.type = 'button';
+    badge.className = 'badge ' + (enabled === ftBSS.length ? 'adopted' : enabled || unknown ? 'pending' : 'offline');
+    badge.textContent = summary;
+    badge.title = `已启用 ${enabled} 个 BSS，待确认 ${unknown} 个。点击查看各 SSID 和频段。`;
+    badge.setAttribute('aria-haspopup', 'dialog');
+    badge.addEventListener('click', () => showFTDetails(dev, ftBSS));
+    out.push(badge);
+  } else {
+    tag(caps.r ? '11r' : '11r 待确认', !!caps.r, caps.r
+      ? 'AP 报告所有 BSS 均已启用 802.11r（FT）' + (caps.md ? '，移动域 ' + caps.md : '')
+      : '这份上报缺少逐 BSS 的 11r 状态');
+  }
   return out;
 }
 
@@ -3174,6 +3368,84 @@ function addrCell(tr, dev) {
     td.appendChild(sub);
   }
   return td;
+}
+
+// 配置状态：把 rev、漂移和应用结果合成一个操作员能直接读的结论。
+// 裸的「rev 5/5」只是数字，操作员真正要问的是「这台 AP 的配置和控制器
+// 一致吗」，而且数字相同时也可能本地文件已被改动。返回的 key 写到状态列
+// 的 data-cfg 上，底部筛选条据此过滤，不再从徽章样式反推语义。
+// 离线设备无法重新读取本地文件，所以不沿用最后一次结论，单独显示待确认。
+function configStatus(dev) {
+  if (dev.sync_state === 'failed') {
+    return {
+      key: 'failed', label: '应用失败', cls: 'failed',
+      title: 'AP 应用配置失败' + (dev.sync_message ? '：' + dev.sync_message : '')
+        + '。可查看 AP 的 /tmp/ac-agent.log 后重新下发。'
+    };
+  }
+  if (dev.sync_state === 'rollback') {
+    return {
+      key: 'rollback', label: '已回滚', cls: 'pending',
+      title: '新配置未通过验证，AP 已回滚到上一版'
+        + (dev.sync_message ? '：' + dev.sync_message : '')
+    };
+  }
+  if (!dev.online) {
+    return {
+      key: 'unknown', label: '待确认', cls: 'offline',
+      title: 'AP 离线，无法确认本地配置是否仍与上次下发一致'
+        + (dev.sync_at ? '；最后一次同步 ' + ago(dev.sync_at) : '')
+    };
+  }
+  if (dev.drift) {
+    const names = (dev.drift_files || '').split(',').filter(Boolean).join('、');
+    return {
+      key: 'drift', label: '本地漂移', cls: 'pending',
+      title: '控制器写入的配置在 AP 上被改动' + (names ? '：' + names : '')
+        + '。用「操作 → 重新下发」可覆盖本地修改。'
+    };
+  }
+  if (!dev.config_rev) {
+    if (dev.state !== 'adopted') return null;
+    return {
+      key: 'none', label: '未下发', cls: 'offline',
+      title: '已采纳，但还没有为这台 AP 生成过配置包'
+    };
+  }
+  if (dev.applied_rev < dev.config_rev) {
+    return {
+      key: 'pending', label: '待下发', cls: 'sync',
+      title: '控制器已生成 rev ' + dev.config_rev + '，AP 当前运行 rev '
+        + (dev.applied_rev || 0) + '，将在下次心跳时应用'
+    };
+  }
+  return {
+    key: 'ok', label: '已同步', cls: 'adopted',
+    title: 'AP 已应用最新配置 rev ' + dev.applied_rev
+      + (dev.sync_at ? '（' + ago(dev.sync_at) + '）' : '')
+  };
+}
+
+// 配置指纹：rev 相同不代表字节相同——本地重打包、回滚到旧包或下载损坏都
+// 可能保留同一个 rev，所以再比一次 sha256。两个值都在时直接给结论，只显示
+// 前 8 位，完整摘要放 tooltip，避免把状态列撑宽。
+function fingerprint(dev) {
+  const target = (dev.config_sha || '').slice(0, 8);
+  const applied = (dev.applied_sha || '').slice(0, 8);
+  if (!target && !applied) return null;
+  const full = '目标包 sha256 ' + (dev.config_sha || '未知')
+    + '\nAP 已应用 sha256 ' + (dev.applied_sha || '未上报');
+  if (target && applied && target !== applied) {
+    return {
+      text: '指纹不一致 ' + applied + ' → ' + target,
+      title: full + '\n同一 rev 的内容不同，建议重新下发。'
+    };
+  }
+  if (target && applied)
+    return { text: '指纹 ' + applied + ' · 内容一致', title: full };
+  if (applied)
+    return { text: '指纹 ' + applied, title: full };
+  return { text: '目标指纹 ' + target, title: full + '\nAP 尚未上报已应用的指纹。' };
 }
 
 function renderDevices(list) {
@@ -3244,12 +3516,29 @@ function renderDevices(list) {
       b.title = '尚未采纳 · 当前' + (dev.online ? '在线' : '离线');
     }
     stRow1.appendChild(b);
+    // 配置状态与「在线/待采纳」是两条独立的轴：在线只说明心跳通，不代表
+    // 配置一致。漂移因此并入这里，不再单独挂一个徽章抢注意力。
+    const cfgState = configStatus(dev);
+    if (cfgState) {
+      st.dataset.cfg = cfgState.key;
+      const c = document.createElement('span');
+      c.className = 'badge ' + cfgState.cls;
+      c.textContent = cfgState.label;
+      c.title = cfgState.title;
+      stRow1.appendChild(c);
+    }
     stack.appendChild(stRow1);
 
     // 第二行：配置归属。每个条目是一个整词 span，换行时整体下移不切断。
+    // rev 不再是主信息，加了标签并降为副文本：结论已经在上面一行。
     const cfg = [];
-    if (dev.config_rev > 0)
-      cfg.push('rev ' + dev.config_rev + (dev.applied_rev ? '/' + dev.applied_rev : ''));
+    if (dev.config_rev > 0) cfg.push('配置 rev ' + dev.config_rev);
+    if (dev.applied_rev > 0) {
+      cfg.push('已应用 rev ' + dev.applied_rev
+        + (dev.sync_at ? ' · ' + ago(dev.sync_at) : ''));
+    }
+    const fp = fingerprint(dev);
+    if (fp) cfg.push(fp);
     // 采纳状态不显示模板时，操作员无法看出这台机器跑的是哪套配置，
     // 解绑重采纳时就容易选错（曾因此拿占位 default 模板去采纳真机）。
     if (dev.template_id) cfg.push('模板 ' + dev.template_id);
@@ -3265,7 +3554,8 @@ function renderDevices(list) {
       for (const item of cfg) {
         const s = document.createElement('span');
         s.className = 'st-meta';
-        s.textContent = item;
+        s.textContent = typeof item === 'string' ? item : item.text;
+        if (item && item.title) s.title = item.title;
         row2.appendChild(s);
       }
       stack.appendChild(row2);
@@ -3307,19 +3597,19 @@ function renderDevices(list) {
     // 之前挤在状态列里用绿色徽章和「在线」抢注意力。
     const capsRow = document.createElement('div');
     capsRow.className = 'st-row';
-    for (const badge of capsBadges(dev)) capsRow.appendChild(badge);
+    const caps = wifiCaps(dev);
+    for (const badge of capsBadges(dev, caps)) capsRow.appendChild(badge);
     steeringTd.appendChild(capsRow);
     // 最后心跳列：主文本是心跳时间；BSS 数量来自同一次心跳上报的 hostapd
     // 枚举，是拓扑事实而非漫游能力，挂在这里正好回答「这份能力报告里
     // 说了几个 BSS」，也给了能力徽章的判定范围。没有上报就不显示。
     const hbTd = document.createElement('td');
     hbTd.textContent = ago(dev.last_seen);
-    const caps = wifiCaps(dev);
     if (caps && typeof caps.bss === 'number') {
       const bssLine = document.createElement('div');
       bssLine.className = 'st-meta';
       bssLine.textContent = 'BSS ' + caps.bss;
-      bssLine.title = '最近心跳上报的 hostapd BSS 数量；11k/11v/11r 徽章要求全部 BSS 满足'
+      bssLine.title = '最近心跳上报的 hostapd BSS 数量'
         + (caps.bss === 0 ? '（0 个说明 AP 当前没有暴露任何 BSS）' : '');
       hbTd.appendChild(bssLine);
     }
@@ -3646,56 +3936,68 @@ $('device-search').addEventListener('input', () => {
 });
 
 let refreshInFlight = false;
+let refreshQueued = false;
 async function refresh() {
-  // 未登录时不轮询：所有管理接口都会 401，只会反复弹登录层。
-  if (!loggedIn || refreshInFlight || document.hidden) return;
+  if (!loggedIn || document.hidden) return;
+  if (refreshInFlight) {
+    refreshQueued = true;
+    return;
+  }
   refreshInFlight = true;
+  const view = currentView;
+  const active = () => loggedIn && currentView === view;
+  const tasks = [];
+  const get = (path, render) => api('GET', '/api/v1/' + path)
+    .then(data => { if (loggedIn) render(data); })
+    .catch(noteUnauthorized);
   try {
-    // Health 无需登录，控制器 ID 与公钥先填充；鉴权状态由 /auth/session 给出。
-    const h = await api('GET', '/api/v1/health');
-    $('acid').textContent = h.ac_id || '–';
-    // 公钥只显示前 16 位，完整值放在悬停提示里，AP 侧排障时对前缀即可。
-    $('pubkey').textContent = h.pubkey ? h.pubkey.slice(0, 16) + '…' : '–';
-    $('pubkey').title = h.pubkey || '';
-
-    const results = await Promise.allSettled([
-      api('GET', '/api/v1/devices'),
-      api('GET', '/api/v1/clients'),
-      api('GET', '/api/v1/groups'),
-    ]);
-    const failed = results.find(r => r.status === 'rejected');
-    if (failed) throw failed.reason;
-    const [d, c, g] = results.map(r => r.value);
-
-    const devices = d.devices || [];
-    apNames = {};
-    for (const dev of devices) apNames[dev.mac] = dev.hostname;
-
-    // 设备行的“采纳”要选模板，模板列表不是每轮都变，加载一次即可。
-    if (!templates.length) await loadTemplates().catch(() => {});
-
-    // 先更新分组缓存，设备行上的分组名才是本轮数据。
-    renderGroups(g.groups || [], devices);
-    renderDevices(devices);
-    renderClients(c);
-    deviceCache = devices;
-    // 固件页的状态（下载中/升级中/失败）在设备行上，复用这次轮询的结果重绘，
-    // 不必再单独请求；下拉选择在 renderFirmwareDevices 内部保留。
-    if (currentView === 'firmware') { renderFirmwareDevices(); await loadFwLog(); }
-    // 射频页的实时状态随同一轮轮询刷新；renderRadioTable 只重绘状态表，
-    // 模板工作频率编辑器留在 loadRF 里，避免轮询重置未保存的编辑。
-    if (currentView === 'rf') await refreshRFStatus();
-    if (currentView === 'ports') await refreshPortStates();
-    // 系统页复用这一轮已经取到的设备列表，再补一次运维查询与事件日志。
-    if (currentView === 'system') {
-      fillDiagDevices(devices);
-      await Promise.allSettled([refreshSystemLive(), loadEvents()]);
+    if (!healthLoaded) {
+      tasks.push(get('health', h => {
+        $('acid').textContent = h.ac_id || '–';
+        $('pubkey').textContent = h.pubkey ? h.pubkey.slice(0, 16) + '…' : '–';
+        $('pubkey').title = h.pubkey || '';
+        healthLoaded = true;
+      }));
     }
-  } catch (e) {
-    /* controller restarting, or the session expired; next tick recovers after login */
-    noteUnauthorized(e);
+    const devices = () => get('devices', data => {
+      deviceCache = data.devices || [];
+      apNames = Object.fromEntries(deviceCache.map(dev => [dev.mac, dev.hostname]));
+      if (!active()) return;
+      if (view === 'firmware') renderFirmwareDevices();
+      if (view === 'system') fillDiagDevices(deviceCache);
+    });
+    if (view === 'devices') {
+      const templateTask = templates.length ? Promise.resolve() : loadTemplates().catch(noteUnauthorized);
+      tasks.push(Promise.all([
+        devices(), get('groups', data => { groupsCache = data.groups || []; }), templateTask,
+      ]).then(() => {
+        if (!active()) return;
+        renderGroups(groupsCache, deviceCache);
+        renderDevices(deviceCache);
+      }));
+    }
+    if (view === 'clients' || view === 'telemetry') {
+      const clientTask = get('clients', data => { if (active()) lastClientPayload = data; });
+      tasks.push(Promise.all([devices(), clientTask]).then(() => {
+        if (!active() || !lastClientPayload) return;
+        if (view === 'clients') renderClients(lastClientPayload);
+        else fillClientPicker(lastClientPayload.clients || []);
+        $('clients-online').textContent = lastClientPayload.online || 0;
+      }));
+    } else {
+      tasks.push(get('clients?summary=1', data => { $('clients-online').textContent = data.online || 0; }));
+    }
+    if (view === 'firmware') tasks.push(devices(), loadFwLog());
+    if (view === 'rf') tasks.push(devices().then(refreshRFStatus));
+    if (view === 'ports') tasks.push(refreshPortStates());
+    if (view === 'system') tasks.push(devices(), refreshSystemLive(), loadEvents());
+    await Promise.allSettled(tasks);
   } finally {
     refreshInFlight = false;
+    if (refreshQueued) {
+      refreshQueued = false;
+      void refresh();
+    }
   }
 }
 
@@ -5235,10 +5537,10 @@ function withDisplayPrefix(a, iface) {
 // 接口不写进覆盖，交给下发时的自动错开；填了就成了显式地址，冲突会在下发
 // 前的预检弹窗里报出来，而不是被静默改写。端口覆盖面板与「修改管理 IP」
 // 弹窗共用这里的行渲染与保存合并。
-function renderIPRows(host, dev) {
+function renderIPRows(host, dev, resolvedInterfaces) {
   host.innerHTML = '';
   const tpl = dev ? templates.find(t => t.id === dev.template_id) : null;
-  const ifaces = ((tpl && tpl.bridge && tpl.bridge.interfaces) || [])
+  const ifaces = (resolvedInterfaces || (tpl && tpl.bridge && tpl.bridge.interfaces) || [])
     .filter(i => i.proto === 'static' && (i.ipaddr || []).length);
   if (!dev || !ifaces.length) {
     const hint = document.createElement('span');
@@ -5254,15 +5556,15 @@ function renderIPRows(host, dev) {
   const current = ov.ipaddr || {};
   for (const i of ifaces) {
     const row = document.createElement('label');
-    row.style.cssText = 'display:flex;gap:10px;align-items:center;margin:6px 0';
+    row.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;margin:8px 0';
     const name = document.createElement('code');
     name.textContent = i.name;
     name.style.cssText = 'min-width:52px';
     const input = document.createElement('input');
     input.dataset.iface = i.name;
-    input.value = (current[i.name] || []).map(a => withDisplayPrefix(a, i)).join(', ');
+    input.value = (current[i.name] || (resolvedInterfaces ? i.ipaddr : [])).map(a => withDisplayPrefix(a, i)).join(', ');
     input.placeholder = '自动（模板 ' + (i.ipaddr || []).join(', ') + '）';
-    input.style.cssText = 'flex:1 1 auto;min-width:200px';
+    input.style.cssText = 'flex:1 1 200px;min-width:0;max-width:100%';
     row.append(name, input);
     host.appendChild(row);
   }
@@ -5273,8 +5575,12 @@ function renderIPRows(host, dev) {
 // ov 并返回；host 里没有输入框时不动 ov。每个非空条目必须带 /掩码（统一
 // 要求：裸地址会继承模板 netmask，模板未声明时 netifd 按 /32 兜底）——
 // 这里做快速拦截，精确校验由服务端 PUT 时的 ParseCIDR 兜底。
-function mergeIPInputs(ov, host) {
-  const ipInputs = Array.from(host.querySelectorAll('input[data-iface]'));
+function mergeIPInputs(ov, host, originalValues) {
+  // A preflight editor displays effective automatic addresses. Editing one
+  // interface must not turn every other automatic address into an override.
+  const ipInputs = Array.from(host.querySelectorAll('input[data-iface]'))
+    .filter((inp, idx) => !originalValues || inp.value !== originalValues[idx]
+      || (ov.ipaddr && Object.prototype.hasOwnProperty.call(ov.ipaddr, inp.dataset.iface)));
   if (!ipInputs.length) return ov;
   const ipaddr = Object.assign({}, ov.ipaddr || {});
   for (const inp of ipInputs) {
@@ -7486,6 +7792,7 @@ document.querySelectorAll('.nav a[data-view]').forEach(a => {
     if (view === 'firmware') loadFirmware();
     if (view === 'system') loadSystem();
     if (view === 'apmgmt') loadSecretPanel();
+    refresh();
   });
 });
 
@@ -7523,7 +7830,7 @@ function fillClientPicker(list) {
     await loadFeatures();
     refresh();
   }
-  setInterval(refresh, 5000);
+  setInterval(() => { if (!refreshInFlight) refresh(); }, 5000);
 })();
 </script>
 
@@ -7621,7 +7928,7 @@ function fillClientPicker(list) {
   }
   const go = q('#ui-todo-go'), later = q('#ui-todo-later');
   if (go) go.addEventListener('click', () => {
-    const tag = q('#rows .badge.pending');
+    const tag = q('#rows button[data-action="adopt"]');
     const row = tag && tag.closest ? tag.closest('tr') : null;
     const target = row || q('#rows');
     if (target && target.scrollIntoView) target.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -7796,21 +8103,24 @@ function fillClientPicker(list) {
       + '<button type="button" class="ui-chip" data-filter="pending" aria-pressed="false">待采纳</button>'
       + '<button type="button" class="ui-chip" data-filter="adopted" aria-pressed="false">已采纳</button>'
       + '<button type="button" class="ui-chip" data-filter="offline" aria-pressed="false">离线</button>'
+      + '<button type="button" class="ui-chip" data-filter="cfg-pending" aria-pressed="false">待下发</button>'
+      + '<button type="button" class="ui-chip" data-filter="cfg-error" aria-pressed="false">配置异常</button>'
       + '</div><span class="ui-filter-count" id="ui-filter-count" aria-live="polite"></span>';
     table.parentNode.insertBefore(bar, table);
   }
 
-  /* 状态列：renderDevices 在 td 上直接写了 data-adopt / data-offline，
+  /* 状态列：renderDevices 在 td 上直接写了 data-adopt / data-offline / data-cfg，
      读属性即可；徽章推断只作为旧结构的兜底 */
   function stateOf(tr) {
     const st = tr.children[5];
-    if (!st) return { adopt: '', offline: false };
+    if (!st) return { adopt: '', offline: false, cfg: '' };
     if (st.dataset && st.dataset.adopt)
-      return { adopt: st.dataset.adopt, offline: st.dataset.offline === '1' };
+      return { adopt: st.dataset.adopt, offline: st.dataset.offline === '1', cfg: st.dataset.cfg || '' };
     const badges = qa('.badge', st), first = badges[0];
     return {
       adopt: first ? (first.classList.contains('pending') ? 'pending' : first.classList.contains('adopted') ? 'adopted' : '') : '',
-      offline: badges.some((b) => b.classList.contains('offline'))
+      offline: badges.some((b) => b.classList.contains('offline')),
+      cfg: ''
     };
   }
   function resetFilter() {
@@ -7836,6 +8146,9 @@ function fillClientPicker(list) {
       if (ok && filter === 'pending') ok = s.adopt === 'pending';
       else if (ok && filter === 'adopted') ok = s.adopt === 'adopted';
       else if (ok && filter === 'offline') ok = s.offline;
+      else if (ok && filter === 'cfg-pending') ok = s.cfg === 'pending' || s.cfg === 'none';
+      else if (ok && filter === 'cfg-error')
+        ok = s.cfg === 'drift' || s.cfg === 'failed' || s.cfg === 'rollback';
       tr.hidden = !ok;
       if (ok) shown++;
     });
