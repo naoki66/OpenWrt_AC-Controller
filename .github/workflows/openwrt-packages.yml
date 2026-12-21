@@ -188,7 +188,7 @@ jobs:
 
       - name: Attach assets to the Release
         if: github.event_name == 'push'
-        uses: softprops/action-gh-release@v3.0.5
+        uses: softprops/action-gh-release@v3.0.6
         with:
           tag_name: ${{ github.ref_name }}
           body_path: dist/release-notes.md
